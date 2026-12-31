@@ -47,7 +47,20 @@ To install the two cargo tools, run `brew install cargo-nextest cargo-deny`.
 Every crate needs `[lints] workspace = true` in its `Cargo.toml`. A test checks
 it.
 
-CI starts Postgres 18 and sets `DATABASE_URL`.
+The server tests need Postgres 18 and `DATABASE_URL`. Each test gets its own
+database. CI starts one. Locally, run:
+
+```sh
+docker run -d --name dorure-pg -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=dorure postgres:18
+export DATABASE_URL=postgres://postgres@127.0.0.1:5432/dorure
+```
+
+To run the server, run `DORURE_DEV_AUTH=1 cargo run -p dorure-server` with the
+same `DATABASE_URL`. It migrates the database and listens on `DORURE_LISTEN`, by
+default `127.0.0.1:3000`. The OpenAPI document is at `/v1/openapi.json`.
+`DORURE_DEV_AUTH=1` trusts the `X-Dorure-User: <email>` header, so use it only in
+development.
 
 ## Product decisions
 
@@ -57,6 +70,7 @@ CI starts Postgres 18 and sets `DATABASE_URL`.
   user gets a personal workspace at sign-up and can create more.
 - Projects nest at any depth. A project has a colour and an icon, from the
   shared Phosphor set or an emoji. There are no sections.
+- A task without a project is in the Inbox.
 - A task has a title, a Markdown description with inline attachments, a priority
   from P1 to P4, a due date, a start date, labels, subtasks at any depth,
   comments and typed links.
@@ -72,7 +86,8 @@ CI starts Postgres 18 and sets `DATABASE_URL`.
 ### Links
 
 - The link types are `next_to_start`, `implemented_by` and `superseded_by`.
-- Done and Cancelled both start the follow-ups.
+- Done and Cancelled both start the follow-ups. A follow-up starts only when it is
+  a Draft and all its predecessors are closed.
 
 ### Labels
 

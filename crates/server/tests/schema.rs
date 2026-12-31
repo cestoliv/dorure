@@ -1,0 +1,398 @@
+//! What the database itself refuses, whatever the caller does.
+
+use sqlx::PgPool;
+
+/// Two workspaces, `a` and `b`, with a valid row in every table. `id('a-task')` is a stable id made
+/// from a name. The rows of `a` fill every optional column, so the seed also proves that a full
+/// row is accepted.
+const SEED: &str = "
+CREATE FUNCTION id(name text) RETURNS uuid LANGUAGE sql IMMUTABLE RETURN md5(name)::uuid;
+
+INSERT INTO users (id, email, display_name) VALUES
+    (id('user'), 'olive@example.com', 'Olive'),
+    (id('other-user'), 'basil@example.com', 'Basil');
+INSERT INTO workspaces (id, name, kind) VALUES
+    (id('a'), 'A', 'personal'),
+    (id('b'), 'B', 'shared');
+INSERT INTO actors (id, workspace_id, kind, user_id, role) VALUES
+    (id('a-user'), id('a'), 'user', id('user'), 'owner'),
+    (id('a-bot'), id('a'), 'bot', NULL, 'member'),
+    (id('b-user'), id('b'), 'user', id('user'), 'admin'),
+    (id('b-bot'), id('b'), 'bot', NULL, 'member');
+INSERT INTO projects (id, workspace_id, parent_id, name, color, icon, position, archived_at) VALUES
+    (id('a-project'), id('a'), NULL, 'Home', NULL, NULL, 'V', NULL),
+    (id('a-child-project'), id('a'), id('a-project'), 'Kitchen', '#ff0000', 'fork-knife', 'V', now()),
+    (id('b-project'), id('b'), NULL, 'Work', NULL, NULL, 'V', NULL);
+INSERT INTO tasks (id, workspace_id, project_id, title, priority, status, assignee_id, position, created_by) VALUES
+    (id('a-task'), id('a'), id('a-project'), 'Cook', 4, 'todo', id('a-user'), 'V', id('a-user')),
+    (id('b-task'), id('b'), id('b-project'), 'Ship', 4, 'todo', id('b-user'), 'V', id('b-user'));
+INSERT INTO tasks (
+    id, workspace_id, project_id, parent_task_id, title, description_md, priority,
+    start_date, start_time, due_date, due_time,
+    status, close_kind, close_url, close_note, close_task_id, closed_at, closed_by,
+    assignee_id, delegate_id, position, created_by
+) VALUES (
+    id('a-subtask'), id('a'), id('a-project'), id('a-task'), 'Buy milk', 'Two litres', 1,
+    '2026-03-01', '2026-03-01T08:00Z', '2026-03-02', '2026-03-02T08:00Z',
+    'done', 'duplicate', 'https://example.com', 'Same as the other', id('a-task'), now(), id('a-bot'),
+    id('a-user'), id('a-bot'), 'V', id('a-bot')
+);
+INSERT INTO labels (id, workspace_id, name, color, prompt) VALUES
+    (id('a-label'), id('a'), 'Shop', '#00ff00', 'Compare prices'),
+    (id('b-label'), id('b'), 'Shop', NULL, '');
+INSERT INTO label_projects (workspace_id, label_id, project_id) VALUES
+    (id('a'), id('a-label'), id('a-project'));
+INSERT INTO task_labels (workspace_id, task_id, label_id) VALUES
+    (id('a'), id('a-task'), id('a-label'));
+INSERT INTO task_links (id, workspace_id, source_task_id, target_task_id, kind) VALUES
+    (id('a-link'), id('a'), id('a-subtask'), id('a-task'), 'superseded_by');
+INSERT INTO comments (id, workspace_id, task_id, author_id, body_md, edited_at) VALUES
+    (id('a-comment'), id('a'), id('a-task'), id('a-user'), 'Hello', now());
+INSERT INTO events (workspace_id, seq, actor_id, entity_type, entity_id, kind, payload) VALUES
+    (id('a'), 1, id('a-user'), 'task', id('a-task'), 'task.created', '{}'),
+    (id('a'), 2, NULL, 'task', id('a-task'), 'task.updated', '{}');
+";
+
+async fn accept(pool: &PgPool, sql: &'static str) {
+    if let Err(error) = sqlx::raw_sql(sql).execute(pool).await {
+        panic!("{error}\n{sql}");
+    }
+}
+
+/// Runs each statement and compares the constraint that refused it. A NOT NULL refusal carries no
+/// constraint name, so its SQLSTATE stands in.
+async fn refuse(pool: &PgPool, cases: &[(&'static str, &str)]) {
+    for &(sql, expected) in cases {
+        let error = match sqlx::raw_sql(sql).execute(pool).await {
+            Ok(_) => panic!("accepted, expected {expected}\n{sql}"),
+            Err(sqlx::Error::Database(error)) => error,
+            Err(error) => panic!("{error}\n{sql}"),
+        };
+        let code = error.code().unwrap_or_default();
+        let refused_by = error.constraint().unwrap_or(&code);
+        assert_eq!(refused_by, expected, "{error}\n{sql}");
+    }
+}
+
+const NOT_NULL: &str = "23502";
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn cross_workspace_references_are_refused(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(&pool, &[
+        ("UPDATE projects SET parent_id = id('b-project') WHERE id = id('a-project')", "projects_parent_fkey"),
+        ("UPDATE tasks SET project_id = id('b-project'), parent_task_id = NULL WHERE id = id('a-subtask')", "tasks_project_fkey"),
+        ("UPDATE tasks SET parent_task_id = id('b-task') WHERE id = id('a-task')", "tasks_parent_fkey"),
+        ("WITH inbox AS (UPDATE tasks SET project_id = NULL WHERE id = id('b-task'))
+          UPDATE tasks SET project_id = NULL, parent_task_id = id('b-task') WHERE id = id('a-subtask')", "tasks_parent_fkey"),
+        ("UPDATE tasks SET assignee_id = id('b-user') WHERE id = id('a-task')", "tasks_assignee_fkey"),
+        ("UPDATE tasks SET delegate_id = id('b-bot') WHERE id = id('a-task')", "tasks_delegate_fkey"),
+        ("UPDATE tasks SET created_by = id('b-user') WHERE id = id('a-task')", "tasks_created_by_fkey"),
+        ("UPDATE tasks SET closed_by = id('b-user') WHERE id = id('a-subtask')", "tasks_closed_by_fkey"),
+        ("UPDATE tasks SET close_task_id = id('b-task') WHERE id = id('a-subtask')", "tasks_close_task_fkey"),
+        ("INSERT INTO task_labels VALUES (id('a'), id('a-subtask'), id('b-label'))", "task_labels_label_fkey"),
+        ("INSERT INTO task_labels VALUES (id('a'), id('b-task'), id('a-label'))", "task_labels_task_fkey"),
+        ("INSERT INTO label_projects VALUES (id('a'), id('a-label'), id('b-project'))", "label_projects_project_fkey"),
+        ("INSERT INTO label_projects VALUES (id('a'), id('b-label'), id('a-project'))", "label_projects_label_fkey"),
+        ("UPDATE task_links SET target_task_id = id('b-task')", "task_links_target_fkey"),
+        ("UPDATE task_links SET source_task_id = id('b-task')", "task_links_source_fkey"),
+        ("UPDATE comments SET task_id = id('b-task')", "comments_task_fkey"),
+        ("UPDATE comments SET author_id = id('b-user')", "comments_author_fkey"),
+        ("UPDATE events SET actor_id = id('b-user')", "events_actor_fkey"),
+        // A workspace or a user that does not exist.
+        ("INSERT INTO projects (workspace_id, name, position) VALUES (id('nothing'), 'x', 'V')", "projects_workspace_fkey"),
+        ("INSERT INTO labels (workspace_id, name) VALUES (id('nothing'), 'x')", "labels_workspace_fkey"),
+        ("INSERT INTO actors (workspace_id, kind) VALUES (id('nothing'), 'bot')", "actors_workspace_fkey"),
+        ("INSERT INTO actors (workspace_id, kind, user_id) VALUES (id('a'), 'user', id('nothing'))", "actors_user_fkey"),
+        ("INSERT INTO events (workspace_id, seq, entity_type, entity_id, kind, payload)
+          VALUES (id('nothing'), 1, 'task', id('a-task'), 'task.created', '{}')", "events_workspace_fkey"),
+    ]).await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn close_without_reason_is_refused(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(&pool, &[
+        ("UPDATE tasks SET status = 'done' WHERE id = id('a-task')", "tasks_closed_has_reason"),
+        ("UPDATE tasks SET status = 'cancelled' WHERE id = id('a-task')", "tasks_closed_has_reason"),
+        // Who and when are there, only the reason is missing.
+        ("UPDATE tasks SET status = 'done', closed_at = now(), closed_by = id('a-user') WHERE id = id('a-task')", "tasks_closed_has_reason"),
+        ("INSERT INTO tasks (workspace_id, project_id, title, priority, status, closed_at, closed_by, assignee_id, position, created_by)
+          VALUES (id('a'), id('a-project'), 'x', 4, 'done', now(), id('a-user'), id('a-user'), 'a', id('a-user'))", "tasks_closed_has_reason"),
+        ("INSERT INTO tasks (workspace_id, project_id, title, priority, status, closed_at, closed_by, assignee_id, position, created_by)
+          VALUES (id('a'), id('a-project'), 'x', 4, 'cancelled', now(), id('a-user'), id('a-user'), 'a', id('a-user'))", "tasks_closed_has_reason"),
+        // The reason is there, who or when is missing.
+        ("UPDATE tasks SET status = 'done', close_kind = 'completed', closed_by = id('a-user') WHERE id = id('a-task')", "tasks_closed_has_reason"),
+        ("UPDATE tasks SET status = 'done', close_kind = 'completed', closed_at = now() WHERE id = id('a-task')", "tasks_closed_has_reason"),
+    ]).await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn every_status_and_close_kind_is_accepted(pool: PgPool) {
+    accept(&pool, SEED).await;
+    for status in ["draft", "todo", "in_progress", "error"] {
+        sqlx::query("UPDATE tasks SET status = $1 WHERE id = id('a-task')")
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect(status);
+    }
+    for status in ["done", "cancelled"] {
+        for (kind, other_task) in [
+            ("completed", None),
+            ("merged_pr", None),
+            ("wont_do", None),
+            ("failed", None),
+            ("duplicate", Some("a-subtask")),
+            ("superseded", Some("a-subtask")),
+        ] {
+            sqlx::query(
+                "UPDATE tasks SET status = $1, close_kind = $2, close_task_id = id($3),
+                    closed_at = now(), closed_by = id('a-user')
+                 WHERE id = id('a-task')",
+            )
+            .bind(status)
+            .bind(kind)
+            .bind(other_task)
+            .execute(&pool)
+            .await
+            .expect(kind);
+        }
+    }
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn duplicate_without_the_other_task_is_refused(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(&pool, &[
+        ("UPDATE tasks SET close_task_id = NULL WHERE id = id('a-subtask')", "tasks_close_task_matches_kind"),
+        ("UPDATE tasks SET close_kind = 'superseded', close_task_id = NULL WHERE id = id('a-subtask')", "tasks_close_task_matches_kind"),
+        ("UPDATE tasks SET close_task_id = id WHERE id = id('a-subtask')", "tasks_close_task_not_itself"),
+        ("UPDATE tasks SET close_kind = 'completed' WHERE id = id('a-subtask')", "tasks_close_task_matches_kind"),
+        ("UPDATE tasks SET close_task_id = id('nothing') WHERE id = id('a-subtask')", "tasks_close_task_fkey"),
+    ]).await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn reason_on_open_task_is_refused(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(
+        &pool,
+        &[
+            (
+                "UPDATE tasks SET status = 'todo' WHERE id = id('a-subtask')",
+                "tasks_closed_has_reason",
+            ),
+            (
+                "UPDATE tasks SET close_kind = 'completed' WHERE id = id('a-task')",
+                "tasks_closed_has_reason",
+            ),
+            (
+                "UPDATE tasks SET close_url = 'https://example.com' WHERE id = id('a-task')",
+                "tasks_closed_has_reason",
+            ),
+            (
+                "UPDATE tasks SET close_note = 'x' WHERE id = id('a-task')",
+                "tasks_closed_has_reason",
+            ),
+            (
+                "UPDATE tasks SET closed_at = now() WHERE id = id('a-task')",
+                "tasks_closed_has_reason",
+            ),
+            (
+                "UPDATE tasks SET closed_by = id('a-user') WHERE id = id('a-task')",
+                "tasks_closed_has_reason",
+            ),
+            (
+                "UPDATE tasks SET close_task_id = id('a-subtask') WHERE id = id('a-task')",
+                "tasks_close_task_matches_kind",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn subtask_in_another_project_is_refused(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(
+        &pool,
+        &[
+            (
+                "UPDATE tasks SET project_id = id('a-child-project') WHERE id = id('a-subtask')",
+                "tasks_parent_fkey",
+            ),
+            (
+                "UPDATE tasks SET project_id = id('a-child-project') WHERE id = id('a-task')",
+                "tasks_parent_fkey",
+            ),
+            // A null project does not switch the check off.
+            (
+                "UPDATE tasks SET project_id = NULL WHERE id = id('a-subtask')",
+                "tasks_parent_fkey",
+            ),
+            (
+                "UPDATE tasks SET project_id = NULL WHERE id = id('a-task')",
+                "tasks_parent_fkey",
+            ),
+        ],
+    )
+    .await;
+    // One statement moves the whole subtree.
+    accept(&pool, "UPDATE tasks SET project_id = id('a-child-project') WHERE id IN (id('a-task'), id('a-subtask'))").await;
+    accept(
+        &pool,
+        "UPDATE tasks SET project_id = NULL WHERE id IN (id('a-task'), id('a-subtask'))",
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn assignee_must_be_a_user_and_delegate_a_bot(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(
+        &pool,
+        &[
+            (
+                "UPDATE tasks SET assignee_id = id('a-bot') WHERE id = id('a-task')",
+                "tasks_assignee_fkey",
+            ),
+            (
+                "UPDATE tasks SET assignee_id = NULL WHERE id = id('a-task')",
+                NOT_NULL,
+            ),
+            (
+                "UPDATE tasks SET delegate_id = id('a-user') WHERE id = id('a-task')",
+                "tasks_delegate_fkey",
+            ),
+            (
+                "UPDATE actors SET user_id = NULL WHERE id = id('a-user')",
+                "actors_user_matches_kind",
+            ),
+            (
+                "UPDATE actors SET user_id = id('other-user') WHERE id = id('a-bot')",
+                "actors_user_matches_kind",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn malformed_values_are_refused(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(&pool, &[
+        ("UPDATE users SET email = ' '", "users_email_not_blank"),
+        ("UPDATE users SET email = repeat('x', 255) WHERE id = id('user')", "users_email_length"),
+        ("UPDATE users SET display_name = ''", "users_display_name_not_blank"),
+        ("UPDATE workspaces SET name = E' \\t\\n'", "workspaces_name_not_blank"),
+        ("UPDATE workspaces SET kind = 'x'", "workspaces_kind_known"),
+        ("UPDATE actors SET kind = 'x', user_id = NULL WHERE id = id('b-bot')", "actors_kind_known"),
+        ("UPDATE actors SET role = 'x'", "actors_role_known"),
+        ("UPDATE projects SET name = ' '", "projects_name_not_blank"),
+        ("UPDATE projects SET parent_id = id WHERE id = id('a-project')", "projects_not_own_parent"),
+        ("INSERT INTO projects (id, workspace_id, name, position)
+          VALUES ('00000000-0000-0000-0000-000000000000', id('a'), 'x', 'x')", "projects_id_not_zero"),
+        ("UPDATE projects SET position = ''", "projects_position_length"),
+        ("UPDATE projects SET position = repeat('x', 256)", "projects_position_length"),
+        ("UPDATE tasks SET title = ' '", "tasks_title_not_blank"),
+        ("UPDATE tasks SET priority = 0", "tasks_priority_range"),
+        ("UPDATE tasks SET priority = 5", "tasks_priority_range"),
+        ("UPDATE tasks SET start_date = NULL WHERE id = id('a-subtask')", "tasks_start_time_needs_date"),
+        ("UPDATE tasks SET due_date = NULL WHERE id = id('a-subtask')", "tasks_due_time_needs_date"),
+        ("UPDATE tasks SET status = 'x' WHERE id = id('a-task')", "tasks_status_known"),
+        ("UPDATE tasks SET close_kind = 'x', close_task_id = NULL WHERE id = id('a-subtask')", "tasks_close_kind_known"),
+        ("UPDATE tasks SET parent_task_id = id WHERE id = id('a-task')", "tasks_not_own_parent"),
+        ("UPDATE tasks SET position = ''", "tasks_position_length"),
+        ("UPDATE tasks SET position = repeat('x', 256)", "tasks_position_length"),
+        ("UPDATE labels SET name = ' '", "labels_name_not_blank"),
+        ("UPDATE labels SET name = repeat('x', 256)", "labels_name_length"),
+        ("UPDATE task_links SET target_task_id = source_task_id", "task_links_not_to_itself"),
+        ("UPDATE task_links SET kind = 'x'", "task_links_kind_known"),
+        ("UPDATE comments SET body_md = E'\\n'", "comments_body_not_blank"),
+    ]).await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn doubles_are_refused_among_live_rows(pool: PgPool) {
+    accept(&pool, SEED).await;
+    let doubles = [
+        // Both at the root, where the parent is null.
+        ("INSERT INTO projects (workspace_id, name, position) VALUES (id('a'), 'x', 'V')", "projects_position_key"),
+        ("INSERT INTO tasks (workspace_id, project_id, title, priority, status, assignee_id, position, created_by)
+          VALUES (id('a'), id('a-project'), 'x', 4, 'todo', id('a-user'), 'V', id('a-user'))", "tasks_position_key"),
+        ("INSERT INTO labels (workspace_id, name) VALUES (id('a'), 'sHOP')", "labels_name_key"),
+    ];
+    refuse(&pool, &doubles).await;
+    refuse(&pool, &[
+        ("INSERT INTO users (email, display_name) VALUES ('OLIVE@example.com', 'x')", "users_email_key"),
+        ("INSERT INTO actors (workspace_id, kind, user_id) VALUES (id('a'), 'user', id('user'))", "actors_user_key"),
+        ("INSERT INTO task_links (workspace_id, source_task_id, target_task_id, kind)
+          VALUES (id('a'), id('a-subtask'), id('a-task'), 'superseded_by')", "task_links_key"),
+        ("INSERT INTO events (workspace_id, seq, entity_type, entity_id, kind, payload)
+          VALUES (id('a'), 1, 'task', id('a-task'), 'task.updated', '{}')", "events_pkey"),
+    ]).await;
+
+    accept(
+        &pool,
+        "
+        UPDATE projects SET deleted_at = now();
+        UPDATE tasks SET deleted_at = now();
+        UPDATE labels SET deleted_at = now();
+    ",
+    )
+    .await;
+    for (sql, _) in doubles {
+        accept(&pool, sql).await;
+    }
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn positions_sort_by_byte(pool: PgPool) {
+    accept(&pool, SEED).await;
+    accept(&pool, "
+        INSERT INTO projects (workspace_id, name, position) VALUES (id('a'), 'x', 'a');
+        INSERT INTO tasks (workspace_id, project_id, title, priority, status, assignee_id, position, created_by)
+        VALUES (id('a'), id('a-project'), 'x', 4, 'todo', id('a-user'), 'a', id('a-user'));
+    ").await;
+    for sql in [
+        "SELECT position FROM projects WHERE workspace_id = id('a') AND parent_id IS NULL ORDER BY position",
+        "SELECT position FROM tasks WHERE workspace_id = id('a') AND parent_task_id IS NULL ORDER BY position",
+    ] {
+        // Most other collations put 'a' first.
+        let positions: Vec<String> = sqlx::query_scalar(sql).fetch_all(&pool).await.expect(sql);
+        assert_eq!(positions, ["V", "a"]);
+    }
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn ids_are_uuid_v7(pool: PgPool) {
+    let defaults: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT table_name::text, column_default::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND column_name = 'id' ORDER BY table_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let expected = [
+        "actors",
+        "comments",
+        "events",
+        "labels",
+        "projects",
+        "task_links",
+        "tasks",
+        "users",
+        "workspaces",
+    ]
+    .map(|table| (table.to_owned(), Some("uuidv7()".to_owned())));
+    assert_eq!(defaults, expected);
+
+    let version: i16 = sqlx::query_scalar(
+        "INSERT INTO workspaces (name, kind) VALUES ('A', 'shared') RETURNING uuid_extract_version(id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(version, 7);
+}
