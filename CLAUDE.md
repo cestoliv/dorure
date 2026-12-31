@@ -1,0 +1,167 @@
+# CLAUDE.md
+
+Dorure is an agent-first todo app: a Rust backend, CLI and MCP server, and
+native apps for iOS, macOS and Android. It is self-hosted.
+
+The Todoist epic "Dorure V1" (`6jHM3wfmvfHmv8QF`) is the source of these
+decisions. It also names the approved mockups and the research reports. Read it
+before you start a task. When a decision changes, update the epic and this file
+together.
+
+## Layout
+
+```
+crates/domain    shared types and pure rules, no I/O and no async code
+crates/server    axum 0.8, sqlx 0.9, Postgres 18 migrations
+crates/core      client shared with Swift and Kotlin through UniFFI, and used by the CLI:
+                 HTTP client, offline sync engine, SQLite store, quick-add parser
+crates/cli       the `dorure` binary
+crates/mcp       the MCP server
+apps/apple       one SwiftUI multiplatform project for iOS and macOS
+apps/android     Compose
+design           tokens.json, shared by the apps
+e2e/flows        one Argent flow per feature, shared by the apps
+```
+
+`e2e/flows`, `design/tokens.json` and the app projects do not exist yet.
+
+All business logic lives in Rust. The apps hold only UI and platform code.
+
+Packages are named `dorure-<folder>`, because a package named `core` collides
+with Rust's own `core`.
+
+## Commands
+
+CI runs these checks. A pull request merges only when all of them pass:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo nextest run --workspace --all-features --locked
+cargo deny --locked check
+```
+
+To install the two cargo tools, run `brew install cargo-nextest cargo-deny`.
+`rust-toolchain.toml` pins the toolchain, and rustup installs it on first use.
+
+Every crate needs `[lints] workspace = true` in its `Cargo.toml`. A test checks
+it.
+
+CI starts Postgres 18 and sets `DATABASE_URL`.
+
+## Product decisions
+
+### Domain
+
+- A workspace is personal or shared. Its roles are owner, admin and member. Each
+  user gets a personal workspace at sign-up and can create more.
+- Projects nest at any depth. A project has a colour and an icon, from the
+  shared Phosphor set or an emoji. There are no sections.
+- A task has a title, a Markdown description with inline attachments, a priority
+  from P1 to P4, a due date, a start date, labels, subtasks at any depth,
+  comments and typed links.
+
+### Statuses
+
+- The statuses are Draft, Todo, In progress, Error, Cancelled and Done.
+- The database refuses a Done or Cancelled task that has no close reason.
+- A close reason is a kind, an optional URL and an optional note. The kinds are
+  Completed, Merged PR, Duplicate, Won't do, Superseded and Failed.
+- Duplicate and Superseded require the other task and create the link.
+
+### Links
+
+- The link types are `next_to_start`, `implemented_by` and `superseded_by`.
+- Done and Cancelled both start the follow-ups.
+
+### Labels
+
+- A label is workspace-wide, or scoped to projects and their children.
+- Each label carries a prompt. No project can override it.
+- An out-of-scope label stays on the task, greyed out. Its prompt is not sent.
+
+### Assignee and delegate
+
+- The assignee is always a human and defaults to the creator.
+- The delegate is an optional bot.
+- A bot gets a task when all of these are true: it is the delegate, the task is
+  Todo, the start date has come, and every `next_to_start` predecessor is closed.
+
+### Bots
+
+- A bot belongs to one workspace. It has a name, an avatar, a webhook URL and
+  tokens.
+- Delivery uses signed webhooks (Standard Webhooks) and a pull inbox.
+- A bot acknowledges within 5 minutes. It runs 3 concurrent tasks by default, and
+  the queue is visible. Retries last about 45 minutes. Then the task goes to
+  Error and the user gets a push.
+- The payload is versioned and carries the full context.
+- A bot can comment, set In progress or Error, create subtasks and follow-ups,
+  close with a reason, and ask a question ("waiting for you").
+- A bot cannot delete or change settings. An agent can still use the
+  machine-wide CLI with the admin token to help configure things.
+
+### Recurrence
+
+- Rules use RRULE. A series has one open occurrence at a time.
+- Closing an occurrence creates the next one, on the next rule date after the
+  scheduled date. It skips past dates.
+- "every!" counts from the close date.
+
+### Sync
+
+- The apps are offline-first. A client writes each operation locally first, and
+  the server puts the operations in one order.
+- Conflicts use hybrid logical clocks, and the last write wins per field.
+- The full action history is kept, and a losing value stays in it.
+- The server rejects tree cycles.
+- A WebSocket tells clients to pull.
+- Search uses Postgres full-text on the server and SQLite FTS5 on devices.
+
+### Auth
+
+- People sign in with email and password (argon2id). Email verification and
+  reset by email exist. Sign-up is by invitation only.
+- The CLI uses the OAuth device flow. Bots use hashed tokens.
+
+### Infrastructure
+
+- The server runs with Docker Compose. It uses the host's existing reverse proxy
+  and backups.
+- Mail goes through the existing self-hosted mail server.
+- Attachments live in Garage S3 with presigned URLs, up to 100 MB per file.
+- Push goes through APNs (`.p8` key) and FCM.
+
+### Quality
+
+- Rust: clippy pedantic, rustfmt, nextest and cargo-deny.
+- Apple: swiftlint and swift-format. Android: ktlint.
+- Every app task needs Rust unit tests, XCUITest or Compose UI tests, and one
+  shared Argent flow that runs on the iOS Simulator and the Android emulator. Its
+  PR shows light and dark screenshots of both platforms.
+
+### Distribution
+
+- No app store. Every release goes to GitHub Releases.
+- iOS: a signed development or ad hoc build.
+- macOS: a signed, notarized DMG with Sparkle 2.
+- Android: a signed APK with an update check.
+- CLI: cargo-dist and axoupdater.
+
+### Design
+
+- The approved mockups are the reference for every screen. The epic lists the
+  chosen variant of each one.
+- The "Waiting for you" filter chip exists on iOS and Android.
+- Android quick add docks to the keyboard. Android dynamic colour is off.
+
+## Platform parity rule
+
+The iOS/macOS task and the Android task of one feature share one acceptance list
+and one Argent flow, `e2e/flows/<feature>.yaml`.
+
+- The task that lands first writes the flow. The other task reuses it unchanged.
+- The owner merges the Apple PR first.
+- The Android task holds the `next:` line for both tasks of the next feature.
+- Each feature task opens with a guard that checks that the previous pair is
+  closed.

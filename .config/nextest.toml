@@ -1,0 +1,6 @@
+[profile.default]
+# Kill a hung test after 60 seconds.
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[profile.ci]
+fail-fast = false
