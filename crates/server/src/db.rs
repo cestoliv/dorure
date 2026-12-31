@@ -33,16 +33,28 @@ impl Write {
             .bind(scope.workspace_id)
             .fetch_one(&mut *tx)
             .await?;
-        Ok(Self::in_new_workspace(
-            tx,
-            scope.workspace_id,
-            scope.actor_id,
-        ))
+        // The extractor read the role before the wait, and the write that held the lock can have
+        // changed it.
+        let same_role: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM actors
+                WHERE workspace_id = $1 AND id = $2 AND role = $3 AND deactivated_at IS NULL
+            )",
+        )
+        .bind(scope.workspace_id)
+        .bind(scope.actor_id)
+        .bind(scope.role.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !same_role {
+            return Err(Error::forbidden());
+        }
+        Ok(Self::locked(tx, scope.workspace_id, scope.actor_id))
     }
 
-    /// For the transaction that inserted the workspace. Nobody else sees the row yet, so there is
-    /// nothing to lock.
-    pub(crate) fn in_new_workspace(
+    /// For a transaction that already holds the workspace lock, or that inserted the workspace.
+    /// Nobody else sees a new row yet, so there is nothing to lock.
+    pub(crate) fn locked(
         tx: Transaction<'static, Postgres>,
         workspace_id: Uuid,
         actor_id: Uuid,
@@ -114,6 +126,11 @@ impl Write {
         .execute(self.conn())
         .await?;
         Ok(())
+    }
+
+    /// Hands the transaction on, still open.
+    pub(crate) fn into_tx(self) -> Transaction<'static, Postgres> {
+        self.tx
     }
 
     pub async fn commit(self) -> Result<(), Error> {

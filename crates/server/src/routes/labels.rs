@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::Scope,
+    auth::{Anyone, Person, Scope},
     db::Write,
     error::Error,
     extract::{Json, Path},
@@ -140,7 +140,7 @@ pub(super) async fn set_on_task(
 )]
 pub async fn list_labels(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
 ) -> Result<Json<Vec<Row<Label>>>, Error> {
     let labels = sqlx::query_scalar(concat!(select!(), " ORDER BY lower(r.name)"))
         .bind(scope.workspace_id)
@@ -157,7 +157,7 @@ pub async fn list_labels(
 )]
 pub async fn create_label(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Json(new): Json<NewLabel>,
 ) -> Result<(StatusCode, Json<Label>), Error> {
     let mut write = Write::begin(&state, &scope).await?;
@@ -186,7 +186,7 @@ pub async fn create_label(
 )]
 pub async fn get_label(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Path(LabelPath { label_id }): Path<LabelPath>,
 ) -> Result<Json<Label>, Error> {
     Ok(Json(find(&state.pool, &scope, label_id).await?))
@@ -199,7 +199,7 @@ pub async fn get_label(
 )]
 pub async fn update_label(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(LabelPath { label_id }): Path<LabelPath>,
     Json(patch): Json<LabelPatch>,
 ) -> Result<Json<Label>, Error> {
@@ -248,7 +248,7 @@ pub async fn update_label(
 )]
 pub async fn delete_label(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(LabelPath { label_id }): Path<LabelPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;

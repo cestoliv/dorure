@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::{closing, labels, projects};
 use crate::{
     AppState,
-    auth::Scope,
+    auth::{Anyone, Person, Scope},
     db::{Deleted, Write, position},
     error::Error,
     extract::{Json, Path, Query},
@@ -99,6 +99,27 @@ pub(super) async fn referenced_task(
     .ok_or_else(|| {
         Error::unprocessable("invalid_reference", "a task in the request does not exist")
     })
+}
+
+/// Checks a new assignee, because the foreign key accepts a removed member. The key refuses
+/// a bot.
+async fn check_assignee(write: &mut Write, scope: &Scope, assignee: Uuid) -> Result<(), Error> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM actors WHERE workspace_id = $1 AND id = $2 AND deactivated_at IS NULL
+        )",
+    )
+    .bind(scope.workspace_id)
+    .bind(assignee)
+    .fetch_one(write.conn())
+    .await?;
+    if !active {
+        return Err(Error::unprocessable(
+            "invalid_reference",
+            "the assignee is not a member of the workspace",
+        ));
+    }
+    Ok(())
 }
 
 /// Two queries, however many tasks there are.
@@ -230,7 +251,7 @@ async fn place(
 )]
 pub async fn list_tasks(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Query(filter): Query<TaskFilter>,
 ) -> Result<Json<Vec<TaskView>>, Error> {
     let mut db = state.pool.acquire().await?;
@@ -266,7 +287,7 @@ pub async fn list_tasks(
 )]
 pub async fn create_task(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Json(mut new): Json<NewTask>,
 ) -> Result<(StatusCode, Json<TaskView>), Error> {
     check_transition(Status::Draft, new.status)?;
@@ -281,7 +302,8 @@ pub async fn create_task(
     let position = place(&mut write, &scope, None, project, parent, new.position).await?;
     new.project_id = project;
     new.position = Some(position);
-    new.assignee_id.get_or_insert(scope.actor_id);
+    let assignee = *new.assignee_id.get_or_insert(scope.actor_id);
+    check_assignee(&mut write, &scope, assignee).await?;
     new.description_md.get_or_insert_default();
     let id = sqlx::query_scalar(concat!(
         "INSERT INTO tasks (workspace_id, created_by, project_id, parent_task_id, title,
@@ -321,7 +343,7 @@ pub async fn create_task(
 )]
 pub async fn get_task(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Path(TaskPath { task_id }): Path<TaskPath>,
 ) -> Result<Json<TaskView>, Error> {
     let mut db = state.pool.acquire().await?;
@@ -416,7 +438,7 @@ async fn relocate(write: &mut Write, scope: &Scope, task: &Task) -> Result<Vec<U
 )]
 pub async fn update_task(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(TaskPath { task_id }): Path<TaskPath>,
     Json(mut patch): Json<TaskPatch>,
 ) -> Result<Json<TaskView>, Error> {
@@ -438,6 +460,10 @@ pub async fn update_task(
         wanted.position = place(&mut write, &scope, id, project, parent, position).await?;
     }
     apply(patch, &mut wanted);
+    // A task can stay with a removed member.
+    if wanted.assignee_id != before.assignee_id {
+        check_assignee(&mut write, &scope, wanted.assignee_id).await?;
+    }
     check_transition(before.status, wanted.status)?;
     check_close(wanted.status, wanted.close_reason.as_ref())?;
     let old_other = closing::other_task(before.close_reason.as_ref());
@@ -500,7 +526,7 @@ pub async fn update_task(
 )]
 pub async fn delete_task(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(TaskPath { task_id }): Path<TaskPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;

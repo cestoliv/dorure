@@ -10,13 +10,17 @@ repository = "https://github.com/cestoliv/dorure"
 publish = false
 
 [workspace.dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "macros", "query", "tokio"] }
+argon2 = "0.6.0"
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "macros", "query", "tokio"] }
+getrandom = "0.4.4"
 jiff = { version = "1.1.1", default-features = false, features = ["serde", "std"] }
+lettre = { version = "0.11.27", default-features = false, features = ["builder", "ring", "smtp-transport", "tokio1", "tokio1-rustls", "webpki-roots"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
+sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["json", "macros", "migrate", "postgres", "runtime-tokio", "uuid"] }
 thiserror = "2.0.28"
-tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["ansi", "fmt"] }
@@ -35,3 +39,10 @@ must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 unwrap_used = "warn"
+
+# Without this, a debug build takes about a second to hash a password.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

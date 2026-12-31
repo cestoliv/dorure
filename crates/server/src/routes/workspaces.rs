@@ -1,11 +1,11 @@
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{NewWorkspace, Role, Workspace, WorkspaceKind, WorkspacePatch};
-use sqlx::{PgExecutor, types::Json as Row};
+use sqlx::{PgExecutor, Postgres, Transaction, types::Json as Row};
 use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::{Scope, User},
+    auth::{Admin, Anyone, Owner, User},
     db::Write,
     error::Error,
     extract::Json,
@@ -18,16 +18,54 @@ macro_rules! columns {
     };
 }
 
-async fn find(db: impl PgExecutor<'_>, scope: &Scope) -> Result<Workspace, Error> {
+pub async fn find(db: impl PgExecutor<'_>, id: Uuid) -> Result<Workspace, Error> {
     let Row(workspace) = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(r) FROM (SELECT ",
         columns!(),
         " FROM workspaces WHERE id = $1 AND deleted_at IS NULL) r"
     ))
-    .bind(scope.workspace_id)
+    .bind(id)
     .fetch_one(db)
     .await?;
     Ok(workspace)
+}
+
+/// Inserts a workspace with its owner, and logs it. The transaction stays open.
+pub async fn create(
+    mut tx: Transaction<'static, Postgres>,
+    user_id: Uuid,
+    name: &str,
+    kind: WorkspaceKind,
+) -> Result<(Write, Workspace), Error> {
+    let Row(workspace): Row<Workspace> = sqlx::query_scalar(concat!(
+        "WITH r AS (INSERT INTO workspaces (name, kind) VALUES ($1, $2) RETURNING ",
+        columns!(),
+        ") SELECT to_jsonb(r) FROM r"
+    ))
+    .bind(name)
+    .bind(kind.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+    let owner: Uuid = sqlx::query_scalar(
+        "INSERT INTO actors (workspace_id, kind, user_id, role) VALUES ($1, 'user', $2, $3)
+         RETURNING id",
+    )
+    .bind(workspace.id)
+    .bind(user_id)
+    .bind(Role::Owner.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut write = Write::locked(tx, workspace.id, owner);
+    write
+        .event(
+            "workspace",
+            workspace.id,
+            "created",
+            None::<&Workspace>,
+            Some(&workspace),
+        )
+        .await?;
+    Ok((write, workspace))
 }
 
 /// The live workspaces of the caller, oldest first.
@@ -37,7 +75,7 @@ async fn find(db: impl PgExecutor<'_>, scope: &Scope) -> Result<Workspace, Error
 ))]
 pub async fn list_workspaces(
     State(state): State<AppState>,
-    User(user_id): User,
+    User { id: user_id, .. }: User,
 ) -> Result<Json<Vec<Row<Workspace>>>, Error> {
     let workspaces = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(r) FROM (SELECT ",
@@ -59,38 +97,11 @@ pub async fn list_workspaces(
 ))]
 pub async fn create_workspace(
     State(state): State<AppState>,
-    User(user_id): User,
+    User { id: user_id, .. }: User,
     Json(new): Json<NewWorkspace>,
 ) -> Result<(StatusCode, Json<Workspace>), Error> {
-    let mut tx = state.pool.begin().await?;
-    let Row(workspace): Row<Workspace> = sqlx::query_scalar(concat!(
-        "WITH r AS (INSERT INTO workspaces (name, kind) VALUES ($1, $2) RETURNING ",
-        columns!(),
-        ") SELECT to_jsonb(r) FROM r"
-    ))
-    .bind(new.name)
-    .bind(WorkspaceKind::Shared.as_str())
-    .fetch_one(&mut *tx)
-    .await?;
-    let owner: Uuid = sqlx::query_scalar(
-        "INSERT INTO actors (workspace_id, kind, user_id, role) VALUES ($1, 'user', $2, $3)
-         RETURNING id",
-    )
-    .bind(workspace.id)
-    .bind(user_id)
-    .bind(Role::Owner.as_str())
-    .fetch_one(&mut *tx)
-    .await?;
-    let mut write = Write::in_new_workspace(tx, workspace.id, owner);
-    write
-        .event(
-            "workspace",
-            workspace.id,
-            "created",
-            None::<&Workspace>,
-            Some(&workspace),
-        )
-        .await?;
+    let tx = state.pool.begin().await?;
+    let (write, workspace) = create(tx, user_id, &new.name, WorkspaceKind::Shared).await?;
     write.commit().await?;
     Ok((StatusCode::CREATED, Json(workspace)))
 }
@@ -101,9 +112,9 @@ pub async fn create_workspace(
 )]
 pub async fn get_workspace(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
 ) -> Result<Json<Workspace>, Error> {
-    Ok(Json(find(&state.pool, &scope).await?))
+    Ok(Json(find(&state.pool, scope.workspace_id).await?))
 }
 
 #[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}",
@@ -113,11 +124,11 @@ pub async fn get_workspace(
 )]
 pub async fn update_workspace(
     State(state): State<AppState>,
-    scope: Scope,
+    Admin(scope): Admin,
     Json(patch): Json<WorkspacePatch>,
 ) -> Result<Json<Workspace>, Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    let before = find(write.conn(), &scope).await?;
+    let before = find(write.conn(), scope.workspace_id).await?;
     let name = patch.name.unwrap_or_else(|| before.name.clone());
     if name == before.name {
         return Ok(Json(before));
@@ -152,9 +163,15 @@ pub async fn update_workspace(
 )]
 pub async fn delete_workspace(
     State(state): State<AppState>,
-    scope: Scope,
+    Owner(scope): Owner,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;
+    if find(write.conn(), scope.workspace_id).await?.kind == WorkspaceKind::Personal {
+        return Err(Error::unprocessable(
+            "personal_workspace",
+            "a personal workspace cannot be deleted",
+        ));
+    }
     let workspace = sqlx::query_scalar(
         "UPDATE workspaces SET deleted_at = statement_timestamp(),
             updated_at = statement_timestamp()
