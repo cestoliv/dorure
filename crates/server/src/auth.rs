@@ -9,7 +9,7 @@ use axum::{
 use dorure_domain::{CreatedToken, Role, TokenKind};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, types::Json};
+use sqlx::{PgConnection, PgExecutor, types::Json};
 use uuid::Uuid;
 
 use crate::{AppState, error::Error, extract::Path};
@@ -175,10 +175,10 @@ pub struct User {
 }
 
 impl User {
-    /// Checks that the token still exists, in a transaction that holds a lock on the user row. A
-    /// password reset can have revoked it while the request waited for that lock.
+    /// Checks that the token still works. A password reset can have revoked it while the request
+    /// waited for a lock on the user row, or while a socket was open.
     pub async fn check(&self, db: &mut PgConnection) -> Result<(), Error> {
-        sqlx::query("SELECT FROM tokens WHERE id = $1")
+        sqlx::query(concat!("SELECT FROM tokens WHERE id = $1 AND ", live!()))
             .bind(self.token_id)
             .fetch_optional(db)
             .await?
@@ -235,6 +235,16 @@ async fn scope(parts: &mut Parts, state: &AppState) -> Result<Scope, Error> {
         Caller::Bot { actor_id } => (None, Some(actor_id)),
     };
     let Path(WorkspacePath { workspace_id }) = Path::from_request_parts(parts, state).await?;
+    find_scope(&state.pool, workspace_id, user_id, bot_id).await
+}
+
+/// Not found when the workspace is deleted or the caller is not in it.
+pub(crate) async fn find_scope(
+    db: impl PgExecutor<'_>,
+    workspace_id: Uuid,
+    user_id: Option<Uuid>,
+    bot_id: Option<Uuid>,
+) -> Result<Scope, Error> {
     let Json(scope) = sqlx::query_scalar(
         "SELECT to_jsonb(r) FROM (
             SELECT a.workspace_id, a.user_id, a.id AS actor_id, a.role
@@ -246,7 +256,7 @@ async fn scope(parts: &mut Parts, state: &AppState) -> Result<Scope, Error> {
     .bind(workspace_id)
     .bind(user_id)
     .bind(bot_id)
-    .fetch_one(&state.pool)
+    .fetch_one(db)
     .await?;
     Ok(scope)
 }

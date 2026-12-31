@@ -4,11 +4,14 @@ use std::fmt;
 
 use axum::{
     Json,
-    extract::rejection::{JsonRejection, PathRejection, QueryRejection},
+    extract::{
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+        ws::rejection::WebSocketUpgradeRejection,
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use dorure_domain::RuleError;
+use dorure_domain::{Rejection, RuleError};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -16,6 +19,9 @@ use utoipa::ToSchema;
 pub struct Error {
     #[serde(skip)]
     status: StatusCode,
+    /// The database refuses the statement itself, so a retry gives the same error.
+    #[serde(skip)]
+    permanent: bool,
     /// Stable, for programs.
     code: &'static str,
     /// For people. It can change.
@@ -26,9 +32,22 @@ impl Error {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
+            permanent: false,
             code,
             message: message.into(),
         }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The answer to an operation that can never apply, or `None` when a retry can work.
+    pub fn rejection(&self) -> Option<Rejection> {
+        (self.status.is_client_error() || self.permanent).then(|| Rejection {
+            code: self.code.to_owned(),
+            message: self.message.clone(),
+        })
     }
 
     pub fn unprocessable(code: &'static str, message: impl Into<String>) -> Self {
@@ -104,6 +123,7 @@ impl From<sqlx::Error> for Error {
         if matches!(error, sqlx::Error::RowNotFound) {
             return Self::not_found();
         }
+        let mut permanent = false;
         if let sqlx::Error::Database(refusal) = &error {
             let message = refusal.constraint().unwrap_or(refusal.message());
             match refusal.code().as_deref() {
@@ -113,15 +133,25 @@ impl From<sqlx::Error> for Error {
                 Some(code) if code.starts_with("22") => {
                     return Self::unprocessable("invalid", message);
                 }
-                _ => {}
+                // Lost connections, conflicts between transactions, limits, locks, shutdowns and
+                // faults of the system go away.
+                Some(code) => {
+                    permanent = !["08", "25", "40", "53", "55", "57", "58", "XX"]
+                        .iter()
+                        .any(|class| code.starts_with(class));
+                }
+                None => {}
             }
         }
         tracing::error!("database error: {error}");
-        Self::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "internal error",
-        )
+        Self {
+            permanent,
+            ..Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error",
+            )
+        }
     }
 }
 
@@ -133,6 +163,12 @@ impl From<JsonRejection> for Error {
 
 impl From<PathRejection> for Error {
     fn from(rejection: PathRejection) -> Self {
+        Self::rejected(rejection.status(), rejection.body_text())
+    }
+}
+
+impl From<WebSocketUpgradeRejection> for Error {
+    fn from(rejection: WebSocketUpgradeRejection) -> Self {
         Self::rejected(rejection.status(), rejection.body_text())
     }
 }

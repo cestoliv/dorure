@@ -15,6 +15,7 @@ mod members;
 mod oauth;
 mod pages;
 mod projects;
+mod sync;
 mod tasks;
 mod tokens;
 mod workspaces;
@@ -83,8 +84,12 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(links::delete_link))
         .routes(routes!(comments::list_comments, comments::create_comment))
         .routes(routes!(comments::update_comment, comments::delete_comment))
+        .routes(routes!(sync::push))
+        .routes(routes!(sync::pull))
         .split_for_parts();
     router
+        // OpenAPI has no words for a socket.
+        .route("/v1/sync/ws", get(sync::watch))
         .route("/v1/openapi.json", get(async || Json(api)))
         .merge(pages::router())
         .fallback(async || Error::not_found())

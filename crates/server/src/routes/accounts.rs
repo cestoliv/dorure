@@ -218,12 +218,14 @@ pub async fn sign_up(
             _ => error.into(),
         },
     )?;
-    let (write, _) = workspaces::create(tx, user.id, "Personal", WorkspaceKind::Personal).await?;
+    let (write, _) =
+        workspaces::create(&state, tx, user.id, "Personal", WorkspaceKind::Personal).await?;
     let mut tx = write.into_tx();
     if let Some((workspace_id, role)) = invited.workspace_id.zip(invited.role) {
-        tx = join(tx, workspace_id, user.id, role).await?;
+        tx = join(&state, tx, workspace_id, user.id, role).await?;
     }
     tx.commit().await?;
+    let _ = state.commits.send(());
     if !user.email_verified {
         send_verification(state, user.id, user.email.clone());
     }
@@ -404,8 +406,9 @@ pub async fn accept_invitation(
         .workspace_id
         .zip(invited.role)
         .ok_or_else(Error::invalid_link)?;
-    let mut tx = join(tx, workspace_id, user.id, role).await?;
+    let mut tx = join(&state, tx, workspace_id, user.id, role).await?;
     let workspace = workspaces::find(&mut *tx, workspace_id).await?;
     tx.commit().await?;
+    let _ = state.commits.send(());
     Ok(Json(workspace))
 }

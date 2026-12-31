@@ -11,8 +11,26 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+dorure-domain = { path = "../domain" }
+futures-util.workspace = true
 jiff.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 unicode-normalization = "0.1.26"
+uuid = { workspace = true, features = ["v7"] }
+webpki-roots.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+dorure-server = { path = "../server" }
 proptest = "1.12.0"
+sqlx.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tower.workspace = true

@@ -47,7 +47,7 @@ To install the two cargo tools, run `brew install cargo-nextest cargo-deny`.
 Every crate needs `[lints] workspace = true` in its `Cargo.toml`. A test checks
 it.
 
-The server tests need Postgres 18 and `DATABASE_URL`. Each test gets its own
+The server and core tests need Postgres 18 and `DATABASE_URL`. Each test gets its own
 database. CI starts one. Locally, run:
 
 ```sh
@@ -150,6 +150,27 @@ that has an account, it makes that account a server admin.
 - The full action history is kept, and a losing value stays in it.
 - The server rejects tree cycles.
 - A WebSocket tells clients to pull.
+- The endpoints are `POST /v1/sync/push`, `GET /v1/sync/pull` and `GET /v1/sync/ws`, for
+  people only. The cursor of a pull is opaque.
+- The server runs each operation through the same write function as REST, once per
+  operation id. A new write route needs a `Command` when it must work offline.
+- Fields that only make sense together share one clock, as in `clock_of`: `start`, `due`,
+  `status` with its close reason, and `parent`. A REST write always wins.
+- An operation that breaks a rule is rejected on its own, and the next ones go on. The
+  device takes it out of the view and keeps it in `rejections()` until the user
+  dismisses it.
+- A delete wins over newer edits. The text of a lost or late edit stays in the history, in
+  an `overridden` event.
+- A synced task drops labels that no longer exist.
+- On a device, `base` is the last row of the server and `view` is that row with the queue
+  on top. The apps read only `view`. Core repeats the rules of the server, so change both
+  together. The property test in `crates/core/tests/sync.rs` compares them.
+- The SQLite file holds the JSON of domain types. When such a type gets a new required
+  field, add a migration in `crates/core/src/sync/store.rs`. Queued commands must stay
+  readable.
+- `Client::sync` and `Client::run` need a tokio runtime with timers and network. The other
+  functions of `Client` need none.
+- Each account has its own SQLite file. Workspaces, members and bots change online only.
 - Search uses Postgres full-text on the server and SQLite FTS5 on devices.
 
 ### Auth

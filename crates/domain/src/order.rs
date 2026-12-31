@@ -20,6 +20,19 @@ pub fn order_key(after: Option<&str>, before: Option<&str>) -> Option<String> {
     }
 }
 
+/// The position to store for a row. `siblings` has the positions of the other rows under the same
+/// parent, in order. Without a wanted position the row goes last. When a sibling holds the wanted
+/// one, the row goes just after that sibling. `None` when the wanted one is no key.
+pub fn place(siblings: &[String], wanted: Option<String>) -> Option<String> {
+    match wanted {
+        None => order_key(siblings.last().map(String::as_str), None),
+        Some(wanted) => match siblings.iter().position(|sibling| *sibling == wanted) {
+            Some(i) => order_key(Some(&wanted), siblings.get(i + 1).map(String::as_str)),
+            None => Some(wanted).filter(|wanted| is_order_key(wanted)),
+        },
+    }
+}
+
 /// A key never ends in `0`, because nothing would fit between `V` and `V0`.
 pub fn is_order_key(key: &str) -> bool {
     !key.is_empty() && !key.ends_with('0') && key.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -138,5 +151,21 @@ mod tests {
         assert_eq!(order_key(Some("W"), Some("V")), None);
         assert_eq!(order_key(Some("V1"), Some("V")), None);
         assert_eq!(order_key(Some("V"), Some("V")), None);
+    }
+
+    #[test]
+    fn a_place_is_never_that_of_a_sibling() {
+        let siblings = ["V", "X"].map(str::to_owned);
+        for (wanted, position) in [
+            (None, Some("Y")),
+            (Some("Z"), Some("Z")),
+            (Some("V"), Some("W")),
+            (Some("X"), Some("Y")),
+            (Some("V0"), None),
+        ] {
+            let placed = place(&siblings, wanted.map(str::to_owned));
+            assert_eq!(placed.as_deref(), position, "{wanted:?}");
+        }
+        assert_eq!(place(&[], None), order_key(None, None));
     }
 }
