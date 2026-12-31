@@ -100,6 +100,25 @@ async fn place(
     position(write.conn(), siblings, wanted).await
 }
 
+/// The live projects with these ids, or all of them. Siblings are in order.
+pub(super) async fn rows(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Row<Project>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(r) FROM (SELECT ",
+        columns!(),
+        " FROM projects WHERE workspace_id = $1 AND deleted_at IS NULL
+            AND ($2::uuid[] IS NULL OR id = ANY($2))
+         ) r ORDER BY r.parent_id NULLS FIRST, r.position"
+    ))
+    .bind(scope.workspace_id)
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
+}
+
 /// Every live project of the workspace, archived ones included. Siblings are in order.
 #[utoipa::path(get, path = "/v1/workspaces/{workspace_id}/projects",
     params(("workspace_id" = Uuid, Path)),
@@ -109,16 +128,45 @@ pub async fn list_projects(
     State(state): State<AppState>,
     Anyone(scope): Anyone,
 ) -> Result<Json<Vec<Row<Project>>>, Error> {
-    let projects = sqlx::query_scalar(concat!(
-        "SELECT to_jsonb(r) FROM (SELECT ",
+    Ok(Json(rows(&state.pool, &scope, None).await?))
+}
+
+pub(super) async fn create(
+    write: &mut Write,
+    scope: &Scope,
+    id: Option<Uuid>,
+    new: NewProject,
+) -> Result<Project, Error> {
+    if let Some(parent) = new.parent_id {
+        check_parent(write, scope, None, parent).await?;
+    }
+    let position = place(write, scope, None, new.parent_id, new.position).await?;
+    let Row(project): Row<Project> = sqlx::query_scalar(concat!(
+        "WITH r AS (
+            INSERT INTO projects (id, workspace_id, parent_id, name, color, icon, position)
+            VALUES (coalesce($7, uuidv7()), $1, $2, $3, $4, $5, $6) RETURNING ",
         columns!(),
-        " FROM projects WHERE workspace_id = $1 AND deleted_at IS NULL) r
-         ORDER BY r.parent_id NULLS FIRST, r.position"
+        ") SELECT to_jsonb(r) FROM r"
     ))
     .bind(scope.workspace_id)
-    .fetch_all(&state.pool)
+    .bind(new.parent_id)
+    .bind(new.name)
+    .bind(new.color)
+    .bind(new.icon)
+    .bind(position)
+    .bind(id)
+    .fetch_one(write.conn())
     .await?;
-    Ok(Json(projects))
+    write
+        .event(
+            "project",
+            project.id,
+            "created",
+            None::<&Project>,
+            Some(&project),
+        )
+        .await?;
+    Ok(project)
 }
 
 /// Without a position, the project goes last under its parent.
@@ -133,34 +181,7 @@ pub async fn create_project(
     Json(new): Json<NewProject>,
 ) -> Result<(StatusCode, Json<Project>), Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    if let Some(parent) = new.parent_id {
-        check_parent(&mut write, &scope, None, parent).await?;
-    }
-    let position = place(&mut write, &scope, None, new.parent_id, new.position).await?;
-    let Row(project): Row<Project> = sqlx::query_scalar(concat!(
-        "WITH r AS (
-            INSERT INTO projects (workspace_id, parent_id, name, color, icon, position)
-            VALUES ($1, $2, $3, $4, $5, $6) RETURNING ",
-        columns!(),
-        ") SELECT to_jsonb(r) FROM r"
-    ))
-    .bind(scope.workspace_id)
-    .bind(new.parent_id)
-    .bind(new.name)
-    .bind(new.color)
-    .bind(new.icon)
-    .bind(position)
-    .fetch_one(write.conn())
-    .await?;
-    write
-        .event(
-            "project",
-            project.id,
-            "created",
-            None::<&Project>,
-            Some(&project),
-        )
-        .await?;
+    let project = create(&mut write, &scope, None, new).await?;
     write.commit().await?;
     Ok((StatusCode::CREATED, Json(project)))
 }
@@ -177,20 +198,14 @@ pub async fn get_project(
     Ok(Json(find(&state.pool, &scope, project_id).await?))
 }
 
-/// With a new parent and no position, the project goes last under that parent.
-#[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}/projects/{project_id}",
-    params(("workspace_id" = Uuid, Path), ("project_id" = Uuid, Path)),
-    request_body = ProjectPatch,
-    responses((status = 200, body = Project), (status = "4XX", body = Error)),
-)]
-pub async fn update_project(
-    State(state): State<AppState>,
-    Person(scope): Person,
-    Path(ProjectPath { project_id }): Path<ProjectPath>,
-    Json(patch): Json<ProjectPatch>,
-) -> Result<Json<Project>, Error> {
-    let mut write = Write::begin(&state, &scope).await?;
-    let before = find(write.conn(), &scope, project_id).await?;
+pub(super) async fn update(
+    write: &mut Write,
+    scope: &Scope,
+    id: Uuid,
+    patch: ProjectPatch,
+) -> Result<Project, Error> {
+    let before = find(write.conn(), scope, id).await?;
+    let patch = write.claim("project", id, patch).await?;
     let mut wanted = before.clone();
     if let Some(name) = patch.name {
         wanted.name = name;
@@ -209,20 +224,13 @@ pub async fn update_project(
     }
     let moves = wanted.parent_id != before.parent_id;
     if let Some(parent) = wanted.parent_id.filter(|_| moves) {
-        check_parent(&mut write, &scope, Some(project_id), parent).await?;
+        check_parent(write, scope, Some(id), parent).await?;
     }
     if moves || patch.position.is_some() {
-        wanted.position = place(
-            &mut write,
-            &scope,
-            Some(project_id),
-            wanted.parent_id,
-            patch.position,
-        )
-        .await?;
+        wanted.position = place(write, scope, Some(id), wanted.parent_id, patch.position).await?;
     }
     if wanted == before {
-        return Ok(Json(before));
+        return Ok(before);
     }
     // The database sets the archive time, like every other time.
     let Row(after): Row<Project> = sqlx::query_scalar(concat!(
@@ -235,7 +243,7 @@ pub async fn update_project(
         ") SELECT to_jsonb(r) FROM r"
     ))
     .bind(scope.workspace_id)
-    .bind(project_id)
+    .bind(id)
     .bind(wanted.parent_id)
     .bind(wanted.name)
     .bind(wanted.color)
@@ -245,29 +253,30 @@ pub async fn update_project(
     .fetch_one(write.conn())
     .await?;
     write
-        .event(
-            "project",
-            project_id,
-            "updated",
-            Some(&before),
-            Some(&after),
-        )
+        .event("project", id, "updated", Some(&before), Some(&after))
         .await?;
-    write.commit().await?;
-    Ok(Json(after))
+    Ok(after)
 }
 
-/// Deletes the project, its sub-projects and all their tasks.
-#[utoipa::path(delete, path = "/v1/workspaces/{workspace_id}/projects/{project_id}",
+/// With a new parent and no position, the project goes last under that parent.
+#[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}/projects/{project_id}",
     params(("workspace_id" = Uuid, Path), ("project_id" = Uuid, Path)),
-    responses((status = 204), (status = "4XX", body = Error)),
+    request_body = ProjectPatch,
+    responses((status = 200, body = Project), (status = "4XX", body = Error)),
 )]
-pub async fn delete_project(
+pub async fn update_project(
     State(state): State<AppState>,
     Person(scope): Person,
     Path(ProjectPath { project_id }): Path<ProjectPath>,
-) -> Result<StatusCode, Error> {
+    Json(patch): Json<ProjectPatch>,
+) -> Result<Json<Project>, Error> {
     let mut write = Write::begin(&state, &scope).await?;
+    let project = update(&mut write, &scope, project_id, patch).await?;
+    write.commit().await?;
+    Ok(Json(project))
+}
+
+pub(super) async fn delete(write: &mut Write, scope: &Scope, id: Uuid) -> Result<(), Error> {
     let projects: Vec<Deleted> = sqlx::query_scalar(
         "WITH RECURSIVE tree AS (
             SELECT id FROM projects WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
@@ -280,7 +289,7 @@ pub async fn delete_project(
         RETURNING jsonb_build_array(id, deleted_at)",
     )
     .bind(scope.workspace_id)
-    .bind(project_id)
+    .bind(id)
     .fetch_all(write.conn())
     .await?;
     if projects.is_empty() {
@@ -297,7 +306,21 @@ pub async fn delete_project(
     .fetch_all(write.conn())
     .await?;
     write.deleted("project", &projects).await?;
-    write.deleted("task", &tasks).await?;
+    write.deleted("task", &tasks).await
+}
+
+/// Deletes the project, its sub-projects and all their tasks.
+#[utoipa::path(delete, path = "/v1/workspaces/{workspace_id}/projects/{project_id}",
+    params(("workspace_id" = Uuid, Path), ("project_id" = Uuid, Path)),
+    responses((status = 204), (status = "4XX", body = Error)),
+)]
+pub async fn delete_project(
+    State(state): State<AppState>,
+    Person(scope): Person,
+    Path(ProjectPath { project_id }): Path<ProjectPath>,
+) -> Result<StatusCode, Error> {
+    let mut write = Write::begin(&state, &scope).await?;
+    delete(&mut write, &scope, project_id).await?;
     write.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

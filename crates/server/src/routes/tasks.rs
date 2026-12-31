@@ -1,13 +1,16 @@
-use std::{collections::HashMap, iter::successors};
+use std::{
+    collections::{BTreeSet, HashMap},
+    iter::successors,
+};
 
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{
     NewTask, Status, Task, TaskPatch, TaskView, check_close, check_transition, creates_cycle,
-    label_applies,
+    out_of_scope_labels,
 };
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{PgConnection, types::Json as Row};
+use sqlx::{PgConnection, PgExecutor, types::Json as Row};
 use utoipa::IntoParams;
 use uuid::Uuid;
 
@@ -82,6 +85,22 @@ pub(super) async fn find(db: &mut PgConnection, scope: &Scope, id: Uuid) -> Resu
     Ok(task)
 }
 
+/// The live tasks with these ids, or all of them.
+pub(super) async fn rows(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Row<Task>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        select!(),
+        " AND ($2::uuid[] IS NULL OR r.id = ANY($2)) ORDER BY r.id"
+    ))
+    .bind(scope.workspace_id)
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
+}
+
 /// Checks that a task named in a request is live, because the foreign keys accept a deleted one.
 /// Returns its project, or `None` in the Inbox.
 pub(super) async fn referenced_task(
@@ -141,10 +160,8 @@ async fn views(
     let view = |task: Task| {
         let path: Vec<Uuid> =
             successors(task.project_id, |id| parents.get(id).copied().flatten()).collect();
-        let applies = |label| label_applies(scopes.get(label).map_or(&[], Vec::as_slice), &path);
-        let out_of_scope = task.label_ids.iter().filter(|label| !applies(label));
         TaskView {
-            out_of_scope_label_ids: out_of_scope.copied().collect(),
+            out_of_scope_label_ids: out_of_scope_labels(&task.label_ids, &scopes, &path),
             task,
         }
     };
@@ -278,39 +295,32 @@ pub async fn list_tasks(
     Ok(Json(views(&mut db, &scope, tasks).await?))
 }
 
-/// A subtask takes the project of its parent. Without a project and a parent, the task goes to the
-/// Inbox. Without a position, it goes last.
-#[utoipa::path(post, path = "/v1/workspaces/{workspace_id}/tasks",
-    params(("workspace_id" = Uuid, Path)),
-    request_body = NewTask,
-    responses((status = 201, body = TaskView), (status = "4XX", body = Error)),
-)]
-pub async fn create_task(
-    State(state): State<AppState>,
-    Person(scope): Person,
-    Json(mut new): Json<NewTask>,
-) -> Result<(StatusCode, Json<TaskView>), Error> {
+pub(super) async fn create(
+    write: &mut Write,
+    scope: &Scope,
+    id: Option<Uuid>,
+    mut new: NewTask,
+) -> Result<Task, Error> {
     check_transition(Status::Draft, new.status)?;
     check_close(new.status, new.close_reason.as_ref())?;
-    let mut write = Write::begin(&state, &scope).await?;
     let parent = new.parent_task_id;
-    let project = home(&mut write, &scope, new.project_id.map(Some), parent).await?;
+    let project = home(write, scope, new.project_id.map(Some), parent).await?;
     let other = closing::other_task(new.close_reason.as_ref());
     if let Some(other) = other {
-        referenced_task(write.conn(), &scope, other).await?;
+        referenced_task(write.conn(), scope, other).await?;
     }
-    let position = place(&mut write, &scope, None, project, parent, new.position).await?;
+    let position = place(write, scope, None, project, parent, new.position).await?;
     new.project_id = project;
     new.position = Some(position);
     let assignee = *new.assignee_id.get_or_insert(scope.actor_id);
-    check_assignee(&mut write, &scope, assignee).await?;
+    check_assignee(write, scope, assignee).await?;
     new.description_md.get_or_insert_default();
     let id = sqlx::query_scalar(concat!(
-        "INSERT INTO tasks (workspace_id, created_by, project_id, parent_task_id, title,
+        "INSERT INTO tasks (id, workspace_id, created_by, project_id, parent_task_id, title,
             description_md, priority, start_date, start_time, due_date, due_time, status,
             close_kind, close_url, close_note, close_task_id, closed_at, closed_by,
             assignee_id, delegate_id, position)
-         SELECT $1, $2, project_id, parent_task_id, title,
+         SELECT coalesce($4, uuidv7()), $1, $2, project_id, parent_task_id, title,
             description_md, priority, start_date, start_time, due_date, due_time, status,
             close_reason->>'kind', close_reason->>'url', close_reason->>'note',
             (close_reason->>'other_task_id')::uuid,
@@ -324,14 +334,32 @@ pub async fn create_task(
     .bind(scope.workspace_id)
     .bind(scope.actor_id)
     .bind(Row(&new))
+    .bind(id)
     .fetch_one(write.conn())
     .await?;
-    labels::set_on_task(&mut write, &scope, id, &new.label_ids).await?;
-    let task = find(write.conn(), &scope, id).await?;
+    labels::set_on_task(write, scope, id, &new.label_ids).await?;
+    let task = find(write.conn(), scope, id).await?;
     write
         .event("task", id, "created", None::<&Task>, Some(&task))
         .await?;
-    closing::move_link(&mut write, &scope, id, None, other).await?;
+    closing::move_link(write, scope, id, None, other).await?;
+    Ok(task)
+}
+
+/// A subtask takes the project of its parent. Without a project and a parent, the task goes to the
+/// Inbox. Without a position, it goes last.
+#[utoipa::path(post, path = "/v1/workspaces/{workspace_id}/tasks",
+    params(("workspace_id" = Uuid, Path)),
+    request_body = NewTask,
+    responses((status = 201, body = TaskView), (status = "4XX", body = Error)),
+)]
+pub async fn create_task(
+    State(state): State<AppState>,
+    Person(scope): Person,
+    Json(new): Json<NewTask>,
+) -> Result<(StatusCode, Json<TaskView>), Error> {
+    let mut write = Write::begin(&state, &scope).await?;
+    let task = create(&mut write, &scope, None, new).await?;
     let view = view(write.conn(), &scope, task).await?;
     write.commit().await?;
     Ok((StatusCode::CREATED, Json(view)))
@@ -349,32 +377,6 @@ pub async fn get_task(
     let mut db = state.pool.acquire().await?;
     let task = find(&mut db, &scope, task_id).await?;
     Ok(Json(view(&mut db, &scope, task).await?))
-}
-
-/// The fields that need no look at other rows. Reopening clears the close reason.
-fn apply(patch: TaskPatch, task: &mut Task) {
-    macro_rules! set {
-        ($($field:ident),*) => {$(
-            if let Some(value) = patch.$field {
-                task.$field = value;
-            }
-        )*};
-    }
-    set!(
-        title,
-        description_md,
-        priority,
-        start_date,
-        start_time,
-        due_date,
-        due_time,
-        status,
-        assignee_id,
-        delegate_id
-    );
-    if patch.close_reason.is_some() || !task.status.is_closed() {
-        task.close_reason = patch.close_reason;
-    }
 }
 
 /// Where a patch puts a task: its project and its parent. Another project, or the Inbox,
@@ -430,52 +432,49 @@ async fn relocate(write: &mut Write, scope: &Scope, task: &Task) -> Result<Vec<U
     .await?)
 }
 
-/// Closing a task starts its follow-ups. A task takes its subtasks along to another project.
-#[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}",
-    params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
-    request_body = TaskPatch,
-    responses((status = 200, body = TaskView), (status = "4XX", body = Error)),
-)]
-pub async fn update_task(
-    State(state): State<AppState>,
-    Person(scope): Person,
-    Path(TaskPath { task_id }): Path<TaskPath>,
-    Json(mut patch): Json<TaskPatch>,
-) -> Result<Json<TaskView>, Error> {
-    let mut write = Write::begin(&state, &scope).await?;
-    let before = find(write.conn(), &scope, task_id).await?;
+pub(super) async fn update(
+    write: &mut Write,
+    scope: &Scope,
+    id: Uuid,
+    patch: TaskPatch,
+) -> Result<Task, Error> {
+    let before = find(write.conn(), scope, id).await?;
+    let mut patch = write.claim("task", id, patch).await?;
     let mut wanted = before.clone();
-    if let Some(ids) = &patch.label_ids {
-        labels::set_on_task(&mut write, &scope, task_id, ids).await?;
-        wanted = find(write.conn(), &scope, task_id).await?;
+    // The task can still carry deleted labels, which `before` does not show. Without a change they
+    // stay, so that a client that has not seen the delete can send them again.
+    let current: BTreeSet<&Uuid> = before.label_ids.iter().collect();
+    let labels = patch.label_ids.as_ref();
+    if let Some(ids) = labels.filter(|ids| ids.iter().collect::<BTreeSet<_>>() != current) {
+        labels::set_on_task(write, scope, id, ids).await?;
+        wanted = find(write.conn(), scope, id).await?;
     }
     if patch.project_id.is_some() || patch.parent_task_id.is_some() {
         (wanted.project_id, wanted.parent_task_id) =
-            destination(&mut write, &scope, &before, &patch).await?;
+            destination(write, scope, &before, &patch).await?;
     }
     let (project, parent) = (wanted.project_id, wanted.parent_task_id);
     let position = patch.position.take();
     if position.is_some() || (project, parent) != (before.project_id, before.parent_task_id) {
-        let id = Some(task_id);
-        wanted.position = place(&mut write, &scope, id, project, parent, position).await?;
+        wanted.position = place(write, scope, Some(id), project, parent, position).await?;
     }
-    apply(patch, &mut wanted);
+    wanted.apply(patch);
     // A task can stay with a removed member.
     if wanted.assignee_id != before.assignee_id {
-        check_assignee(&mut write, &scope, wanted.assignee_id).await?;
+        check_assignee(write, scope, wanted.assignee_id).await?;
     }
     check_transition(before.status, wanted.status)?;
     check_close(wanted.status, wanted.close_reason.as_ref())?;
     let old_other = closing::other_task(before.close_reason.as_ref());
     let other = closing::other_task(wanted.close_reason.as_ref());
     if let Some(other) = other.filter(|_| other != old_other) {
-        referenced_task(write.conn(), &scope, other).await?;
+        referenced_task(write.conn(), scope, other).await?;
     }
     if wanted == before {
-        return Ok(Json(view(write.conn(), &scope, before).await?));
+        return Ok(before);
     }
 
-    let subtasks = relocate(&mut write, &scope, &wanted).await?;
+    let subtasks = relocate(write, scope, &wanted).await?;
     // A correction of the reason keeps who closed the task and when.
     sqlx::query(concat!(
         "UPDATE tasks SET title = sent.title, description_md = sent.description_md,
@@ -494,17 +493,17 @@ pub async fn update_task(
         " WHERE workspace_id = $1 AND id = $2"
     ))
     .bind(scope.workspace_id)
-    .bind(task_id)
+    .bind(id)
     .bind(Row(&wanted))
     .bind(scope.actor_id)
     .execute(write.conn())
     .await?;
-    let after = find(write.conn(), &scope, task_id).await?;
+    let after = find(write.conn(), scope, id).await?;
     write
-        .event("task", task_id, "updated", Some(&before), Some(&after))
+        .event("task", id, "updated", Some(&before), Some(&after))
         .await?;
     if after.status.is_closed() && !before.status.is_closed() {
-        closing::start_follow_ups(&mut write, &scope, task_id).await?;
+        closing::start_follow_ups(write, scope, id).await?;
     }
     let old = json!({"project_id": before.project_id});
     let new = json!({"project_id": after.project_id});
@@ -513,10 +512,49 @@ pub async fn update_task(
             .event("task", subtask, "updated", Some(&old), Some(&new))
             .await?;
     }
-    closing::move_link(&mut write, &scope, task_id, old_other, other).await?;
-    let view = view(write.conn(), &scope, after).await?;
+    closing::move_link(write, scope, id, old_other, other).await?;
+    Ok(after)
+}
+
+/// Closing a task starts its follow-ups. A task takes its subtasks along to another project.
+#[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}",
+    params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
+    request_body = TaskPatch,
+    responses((status = 200, body = TaskView), (status = "4XX", body = Error)),
+)]
+pub async fn update_task(
+    State(state): State<AppState>,
+    Person(scope): Person,
+    Path(TaskPath { task_id }): Path<TaskPath>,
+    Json(patch): Json<TaskPatch>,
+) -> Result<Json<TaskView>, Error> {
+    let mut write = Write::begin(&state, &scope).await?;
+    let task = update(&mut write, &scope, task_id, patch).await?;
+    let view = view(write.conn(), &scope, task).await?;
     write.commit().await?;
     Ok(Json(view))
+}
+
+pub(super) async fn delete(write: &mut Write, scope: &Scope, id: Uuid) -> Result<(), Error> {
+    let tasks: Vec<Deleted> = sqlx::query_scalar(
+        "WITH RECURSIVE tree AS (
+            SELECT id FROM tasks WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+            UNION ALL
+            SELECT t.id FROM tasks t JOIN tree ON tree.id = t.parent_task_id
+            WHERE t.workspace_id = $1 AND t.deleted_at IS NULL
+        )
+        UPDATE tasks SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+        WHERE workspace_id = $1 AND id IN (SELECT id FROM tree)
+        RETURNING jsonb_build_array(id, deleted_at)",
+    )
+    .bind(scope.workspace_id)
+    .bind(id)
+    .fetch_all(write.conn())
+    .await?;
+    if tasks.is_empty() {
+        return Err(Error::not_found());
+    }
+    write.deleted("task", &tasks).await
 }
 
 /// Deletes the task and all its subtasks.
@@ -530,25 +568,7 @@ pub async fn delete_task(
     Path(TaskPath { task_id }): Path<TaskPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    let tasks: Vec<Deleted> = sqlx::query_scalar(
-        "WITH RECURSIVE tree AS (
-            SELECT id FROM tasks WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-            UNION ALL
-            SELECT t.id FROM tasks t JOIN tree ON tree.id = t.parent_task_id
-            WHERE t.workspace_id = $1 AND t.deleted_at IS NULL
-        )
-        UPDATE tasks SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
-        WHERE workspace_id = $1 AND id IN (SELECT id FROM tree)
-        RETURNING jsonb_build_array(id, deleted_at)",
-    )
-    .bind(scope.workspace_id)
-    .bind(task_id)
-    .fetch_all(write.conn())
-    .await?;
-    if tasks.is_empty() {
-        return Err(Error::not_found());
-    }
-    write.deleted("task", &tasks).await?;
+    delete(&mut write, &scope, task_id).await?;
     write.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

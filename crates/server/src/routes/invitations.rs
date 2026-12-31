@@ -155,6 +155,7 @@ async fn member(
 /// Makes the user a member, or brings a removed one back with the new role. A deleted workspace
 /// refuses, as an unknown link does.
 pub async fn join(
+    state: &AppState,
     mut tx: Transaction<'static, Postgres>,
     workspace_id: Uuid,
     user_id: Uuid,
@@ -195,7 +196,7 @@ pub async fn join(
     } else {
         "created"
     };
-    let mut write = Write::locked(tx, workspace_id, id);
+    let mut write = Write::locked(state, tx, workspace_id, id);
     write
         .event("member", id, verb, before.as_ref(), after.as_ref())
         .await?;

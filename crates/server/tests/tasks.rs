@@ -1265,6 +1265,23 @@ async fn duplicate_link_is_409(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn a_patch_with_the_same_labels_keeps_a_deleted_one(pool: PgPool) {
+    let home = Home::new(pool).await;
+    let live = home.post("/labels", json!({"name": "live"})).await["id"].clone();
+    let dead = home.post("/labels", json!({"name": "dead"})).await["id"].clone();
+    let body = json!({"title": "a", "label_ids": [live, dead]});
+    let task = home.post("/tasks", body).await;
+    home.delete(&format!("/labels/{}", dead.as_str().unwrap()))
+        .await;
+    let path = format!("/tasks/{}", id(&task));
+    // A client that has not seen the delete still sends both.
+    for labels in [json!([live]), json!([live, dead])] {
+        let patched = home.patch(&path, json!({"label_ids": labels})).await;
+        assert_eq!(patched["label_ids"], json!([live]));
+    }
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
 async fn openapi_lists_every_route(pool: PgPool) {
     let app = App::new(pool);
     let (status, api) = app.call("GET", "/v1/openapi.json", None, None).await;
@@ -1289,6 +1306,8 @@ async fn openapi_lists_every_route(pool: PgPool) {
         ("/v1/oauth/device/approve".to_owned(), vec!["post"]),
         ("/v1/invitations".to_owned(), vec!["post"]),
         ("/v1/me".to_owned(), vec!["get"]),
+        ("/v1/sync/push".to_owned(), vec!["post"]),
+        ("/v1/sync/pull".to_owned(), vec!["get"]),
         ("/v1/tokens".to_owned(), vec!["get", "post"]),
         ("/v1/tokens/{token_id}".to_owned(), vec!["delete"]),
         ("/v1/workspaces".to_owned(), vec!["get", "post"]),

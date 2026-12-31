@@ -25,20 +25,11 @@ pub async fn move_link(
         return Ok(());
     }
     if let Some(from) = from {
-        let link = sqlx::query_scalar(
-            "SELECT id FROM task_links
-             WHERE workspace_id = $1 AND source_task_id = $2 AND target_task_id = $3 AND kind = $4",
-        )
-        .bind(scope.workspace_id)
-        .bind(task)
-        .bind(from)
-        .bind(LinkKind::SupersededBy.as_str())
-        .fetch_one(write.conn())
-        .await?;
+        let link = links::between(write, scope, task, from, LinkKind::SupersededBy).await?;
         links::remove(write, scope, link).await?;
     }
     if let Some(to) = to {
-        links::add(write, scope, task, to, LinkKind::SupersededBy).await?;
+        links::add(write, scope, None, task, to, LinkKind::SupersededBy).await?;
     }
     Ok(())
 }

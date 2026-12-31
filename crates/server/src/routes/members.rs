@@ -1,7 +1,7 @@
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{Member, MemberPatch, Role};
 use serde::Deserialize;
-use sqlx::{PgConnection, types::Json as Row};
+use sqlx::{PgConnection, PgExecutor, types::Json as Row};
 use uuid::Uuid;
 
 use crate::{
@@ -96,6 +96,22 @@ async fn cancel_invitations(
     Ok(())
 }
 
+/// The people with these actor ids, or all of them, oldest first. Removed ones too.
+pub(super) async fn rows(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Row<Member>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        select!(),
+        " AND ($2::uuid[] IS NULL OR r.id = ANY($2)) ORDER BY r.id"
+    ))
+    .bind(scope.workspace_id)
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
+}
+
 /// The people of the workspace, oldest first. Removed ones have `deactivated_at`, so that a client
 /// can name the author of old work.
 #[utoipa::path(get, path = "/v1/workspaces/{workspace_id}/members",
@@ -106,11 +122,7 @@ pub async fn list_members(
     State(state): State<AppState>,
     Anyone(scope): Anyone,
 ) -> Result<Json<Vec<Row<Member>>>, Error> {
-    let members = sqlx::query_scalar(concat!(select!(), " ORDER BY r.id"))
-        .bind(scope.workspace_id)
-        .fetch_all(&state.pool)
-        .await?;
-    Ok(Json(members))
+    Ok(Json(rows(&state.pool, &scope, None).await?))
 }
 
 /// Change the role of a member. The last owner stays one.

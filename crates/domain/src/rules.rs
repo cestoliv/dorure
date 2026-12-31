@@ -1,11 +1,11 @@
 //! The rules that do not need a database.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use jiff::{Timestamp, civil::Date};
 use uuid::Uuid;
 
-use crate::{CloseKind, CloseReason, Status};
+use crate::{CloseKind, CloseReason, Status, Task, TaskPatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuleError {
@@ -55,6 +55,34 @@ impl CloseKind {
     }
 }
 
+impl Task {
+    /// Sets the fields that need no look at other rows. Reopening clears the close reason.
+    pub fn apply(&mut self, patch: TaskPatch) {
+        macro_rules! set {
+            ($($field:ident),*) => {$(
+                if let Some(value) = patch.$field {
+                    self.$field = value;
+                }
+            )*};
+        }
+        set!(
+            title,
+            description_md,
+            priority,
+            start_date,
+            start_time,
+            due_date,
+            due_time,
+            status,
+            assignee_id,
+            delegate_id
+        );
+        if patch.close_reason.is_some() || !self.status.is_closed() {
+            self.close_reason = patch.close_reason;
+        }
+    }
+}
+
 pub fn check_transition(from: Status, to: Status) -> Result<(), RuleError> {
     if from.can_become(to) {
         Ok(())
@@ -80,6 +108,19 @@ pub fn check_close(status: Status, reason: Option<&CloseReason>) -> Result<(), R
 /// `project_path` is the task's project and all its ancestors. An empty scope applies everywhere.
 pub fn label_applies(scope: &[Uuid], project_path: &[Uuid]) -> bool {
     scope.is_empty() || project_path.iter().any(|id| scope.contains(id))
+}
+
+/// The labels of a task that do not apply where it is. `scopes` has the projects of each label that
+/// has a scope, and `path` is as in `label_applies`.
+#[expect(clippy::implicit_hasher, reason = "every caller has the default one")]
+pub fn out_of_scope_labels(
+    label_ids: &[Uuid],
+    scopes: &HashMap<Uuid, Vec<Uuid>>,
+    path: &[Uuid],
+) -> Vec<Uuid> {
+    let applies = |label| label_applies(scopes.get(label).map_or(&[], Vec::as_slice), path);
+    let out_of_scope = label_ids.iter().filter(|label| !applies(label));
+    out_of_scope.copied().collect()
 }
 
 /// The caller gives `today`, because it depends on the user's time zone.

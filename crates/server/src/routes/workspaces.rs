@@ -32,6 +32,7 @@ pub async fn find(db: impl PgExecutor<'_>, id: Uuid) -> Result<Workspace, Error>
 
 /// Inserts a workspace with its owner, and logs it. The transaction stays open.
 pub async fn create(
+    state: &AppState,
     mut tx: Transaction<'static, Postgres>,
     user_id: Uuid,
     name: &str,
@@ -55,7 +56,7 @@ pub async fn create(
     .bind(Role::Owner.as_str())
     .fetch_one(&mut *tx)
     .await?;
-    let mut write = Write::locked(tx, workspace.id, owner);
+    let mut write = Write::locked(state, tx, workspace.id, owner);
     write
         .event(
             "workspace",
@@ -101,7 +102,7 @@ pub async fn create_workspace(
     Json(new): Json<NewWorkspace>,
 ) -> Result<(StatusCode, Json<Workspace>), Error> {
     let tx = state.pool.begin().await?;
-    let (write, workspace) = create(tx, user_id, &new.name, WorkspaceKind::Shared).await?;
+    let (write, workspace) = create(&state, tx, user_id, &new.name, WorkspaceKind::Shared).await?;
     write.commit().await?;
     Ok((StatusCode::CREATED, Json(workspace)))
 }

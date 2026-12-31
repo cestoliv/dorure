@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{Comment, CommentPatch, NewComment};
 use serde::Deserialize;
-use sqlx::types::Json as Row;
+use sqlx::{PgExecutor, types::Json as Row};
 use uuid::Uuid;
 
 use super::tasks::{self, TaskPath};
@@ -40,6 +42,26 @@ async fn find(write: &mut Write, scope: &Scope, id: Uuid) -> Result<Comment, Err
     Ok(comment)
 }
 
+/// The live comments with these ids, or all of them. The ones on a deleted task are left out.
+pub(super) async fn rows(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Row<Comment>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(r) FROM (SELECT ",
+        columns!(),
+        " FROM comments WHERE workspace_id = $1 AND deleted_at IS NULL
+            AND ($2::uuid[] IS NULL OR id = ANY($2))
+            AND task_id IN (SELECT id FROM tasks WHERE workspace_id = $1 AND deleted_at IS NULL)
+         ) r ORDER BY r.id"
+    ))
+    .bind(scope.workspace_id)
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
+}
+
 /// The comments of a task, oldest first.
 #[utoipa::path(get, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}/comments",
     params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
@@ -65,6 +87,40 @@ pub async fn list_comments(
     Ok(Json(comments))
 }
 
+pub(super) async fn create(
+    write: &mut Write,
+    scope: &Scope,
+    id: Option<Uuid>,
+    task_id: Uuid,
+    new: NewComment,
+) -> Result<Comment, Error> {
+    tasks::find(write.conn(), scope, task_id).await?;
+    let Row(comment): Row<Comment> = sqlx::query_scalar(concat!(
+        "WITH r AS (
+            INSERT INTO comments (id, workspace_id, task_id, author_id, body_md)
+            VALUES (coalesce($5, uuidv7()), $1, $2, $3, $4) RETURNING ",
+        columns!(),
+        ") SELECT to_jsonb(r) FROM r"
+    ))
+    .bind(scope.workspace_id)
+    .bind(task_id)
+    .bind(scope.actor_id)
+    .bind(new.body_md)
+    .bind(id)
+    .fetch_one(write.conn())
+    .await?;
+    write
+        .event(
+            "comment",
+            comment.id,
+            "created",
+            None::<&Comment>,
+            Some(&comment),
+        )
+        .await?;
+    Ok(comment)
+}
+
 #[utoipa::path(post, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}/comments",
     params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
     request_body = NewComment,
@@ -77,31 +133,49 @@ pub async fn create_comment(
     Json(new): Json<NewComment>,
 ) -> Result<(StatusCode, Json<Comment>), Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    tasks::find(write.conn(), &scope, task_id).await?;
-    let Row(comment): Row<Comment> = sqlx::query_scalar(concat!(
+    let comment = create(&mut write, &scope, None, task_id, new).await?;
+    write.commit().await?;
+    Ok((StatusCode::CREATED, Json(comment)))
+}
+
+pub(super) async fn update(
+    write: &mut Write,
+    scope: &Scope,
+    id: Uuid,
+    patch: CommentPatch,
+) -> Result<Comment, Error> {
+    let before = find(write, scope, id).await?;
+    if before.author_id != scope.actor_id {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "not_the_author",
+            "only the author can edit a comment",
+        ));
+    }
+    let patch = BTreeMap::from([("body_md".to_owned(), patch.body_md)]);
+    let mut patch = write.claim("comment", id, patch).await?;
+    let Some(body_md) = patch
+        .remove("body_md")
+        .filter(|body_md| *body_md != before.body_md)
+    else {
+        return Ok(before);
+    };
+    let Row(after): Row<Comment> = sqlx::query_scalar(concat!(
         "WITH r AS (
-            INSERT INTO comments (workspace_id, task_id, author_id, body_md)
-            VALUES ($1, $2, $3, $4) RETURNING ",
+            UPDATE comments SET body_md = $3, edited_at = statement_timestamp()
+            WHERE workspace_id = $1 AND id = $2 RETURNING ",
         columns!(),
         ") SELECT to_jsonb(r) FROM r"
     ))
     .bind(scope.workspace_id)
-    .bind(task_id)
-    .bind(scope.actor_id)
-    .bind(new.body_md)
+    .bind(id)
+    .bind(body_md)
     .fetch_one(write.conn())
     .await?;
     write
-        .event(
-            "comment",
-            comment.id,
-            "created",
-            None::<&Comment>,
-            Some(&comment),
-        )
+        .event("comment", id, "updated", Some(&before), Some(&after))
         .await?;
-    write.commit().await?;
-    Ok((StatusCode::CREATED, Json(comment)))
+    Ok(after)
 }
 
 /// Only the author can edit a comment.
@@ -117,40 +191,22 @@ pub async fn update_comment(
     Json(patch): Json<CommentPatch>,
 ) -> Result<Json<Comment>, Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    let before = find(&mut write, &scope, comment_id).await?;
-    if before.author_id != scope.actor_id {
-        return Err(Error::new(
-            StatusCode::FORBIDDEN,
-            "not_the_author",
-            "only the author can edit a comment",
-        ));
-    }
-    if patch.body_md == before.body_md {
-        return Ok(Json(before));
-    }
-    let Row(after): Row<Comment> = sqlx::query_scalar(concat!(
-        "WITH r AS (
-            UPDATE comments SET body_md = $3, edited_at = statement_timestamp()
-            WHERE workspace_id = $1 AND id = $2 RETURNING ",
-        columns!(),
-        ") SELECT to_jsonb(r) FROM r"
-    ))
+    let comment = update(&mut write, &scope, comment_id, patch).await?;
+    write.commit().await?;
+    Ok(Json(comment))
+}
+
+pub(super) async fn delete(write: &mut Write, scope: &Scope, id: Uuid) -> Result<(), Error> {
+    find(write, scope, id).await?;
+    let comment = sqlx::query_scalar(
+        "UPDATE comments SET deleted_at = statement_timestamp()
+         WHERE workspace_id = $1 AND id = $2 RETURNING jsonb_build_array(id, deleted_at)",
+    )
     .bind(scope.workspace_id)
-    .bind(comment_id)
-    .bind(patch.body_md)
+    .bind(id)
     .fetch_one(write.conn())
     .await?;
-    write
-        .event(
-            "comment",
-            comment_id,
-            "updated",
-            Some(&before),
-            Some(&after),
-        )
-        .await?;
-    write.commit().await?;
-    Ok(Json(after))
+    write.deleted("comment", &[comment]).await
 }
 
 #[utoipa::path(delete, path = "/v1/workspaces/{workspace_id}/comments/{comment_id}",
@@ -163,16 +219,7 @@ pub async fn delete_comment(
     Path(CommentPath { comment_id }): Path<CommentPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    find(&mut write, &scope, comment_id).await?;
-    let comment = sqlx::query_scalar(
-        "UPDATE comments SET deleted_at = statement_timestamp()
-         WHERE workspace_id = $1 AND id = $2 RETURNING jsonb_build_array(id, deleted_at)",
-    )
-    .bind(scope.workspace_id)
-    .bind(comment_id)
-    .fetch_one(write.conn())
-    .await?;
-    write.deleted("comment", &[comment]).await?;
+    delete(&mut write, &scope, comment_id).await?;
     write.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

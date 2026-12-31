@@ -1,7 +1,7 @@
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{Bot, BotPatch, CreatedToken, NewBot, NewToken, Token, TokenKind};
 use serde::Deserialize;
-use sqlx::{PgConnection, types::Json as Row};
+use sqlx::{PgConnection, PgExecutor, types::Json as Row};
 use uuid::Uuid;
 
 use crate::{
@@ -43,6 +43,24 @@ async fn find(db: &mut PgConnection, scope: &Scope, id: Uuid) -> Result<Bot, Err
     Ok(bot)
 }
 
+/// The bots with these actor ids, or all of them, oldest first.
+pub(super) async fn rows(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Row<Bot>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(r) FROM (SELECT ",
+        columns!(),
+        " FROM bots WHERE workspace_id = $1 AND ($2::uuid[] IS NULL OR actor_id = ANY($2))
+         ) r ORDER BY r.id"
+    ))
+    .bind(scope.workspace_id)
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
+}
+
 /// The bots of the workspace, oldest first.
 #[utoipa::path(get, path = "/v1/workspaces/{workspace_id}/bots",
     params(("workspace_id" = Uuid, Path)),
@@ -52,15 +70,7 @@ pub async fn list_bots(
     State(state): State<AppState>,
     Anyone(scope): Anyone,
 ) -> Result<Json<Vec<Row<Bot>>>, Error> {
-    let bots = sqlx::query_scalar(concat!(
-        "SELECT to_jsonb(r) FROM (SELECT ",
-        columns!(),
-        " FROM bots WHERE workspace_id = $1) r ORDER BY r.id"
-    ))
-    .bind(scope.workspace_id)
-    .fetch_all(&state.pool)
-    .await?;
-    Ok(Json(bots))
+    Ok(Json(rows(&state.pool, &scope, None).await?))
 }
 
 #[utoipa::path(post, path = "/v1/workspaces/{workspace_id}/bots",

@@ -1,0 +1,1566 @@
+//! The store and the client together. The pulls are made by hand.
+
+// clippy.toml allows `unwrap` only inside `#[test]` functions, not in their helpers.
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, Weak},
+    time::Instant,
+};
+
+use dorure_domain::{
+    Bot, CloseKind, CloseReason, Command, Comment, Deleted, HlcTime, LinkKind, Member, NewLabel,
+    NewLink, NewProject, NewTask, Operation, Pulled, PushResult, Rejection, Role, Status, Task,
+    TaskLink, TaskPatch, Workspace, WorkspaceChanges, WorkspaceKind,
+};
+use jiff::{Timestamp, civil::date};
+
+use super::*;
+
+const WORKSPACE: Uuid = Uuid::from_u128(1);
+const ME: Uuid = Uuid::from_u128(2);
+const OTHER: Uuid = Uuid::from_u128(3);
+const REMOVED: Uuid = Uuid::from_u128(4);
+const BOT: Uuid = Uuid::from_u128(5);
+const UNKNOWN: Uuid = Uuid::from_u128(99);
+
+/// 2026-03-01, 08:00.
+fn now() -> Timestamp {
+    "2026-03-01T08:00:00Z".parse().unwrap()
+}
+
+fn hlc(time: &str) -> HlcTime {
+    let time: Timestamp = time.parse().unwrap();
+    HlcTime(u64::try_from(time.as_millisecond()).unwrap() << 16)
+}
+
+struct Device {
+    folder: tempfile::TempDir,
+    client: Arc<Client>,
+}
+
+impl std::ops::Deref for Device {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
+fn open(folder: &tempfile::TempDir) -> Arc<Client> {
+    let path = folder.path().join("dorure.db").display().to_string();
+    let client = Client::open(path, "http://localhost".into(), "dct_a".into()).unwrap();
+    client.store().now = now;
+    client
+}
+
+impl Device {
+    /// A device that has pulled a workspace with nothing in it.
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let client = open(&folder);
+        let device = Self { folder, client };
+        // From an hour before `now`, and the other pulls are from an hour after it.
+        let first = Pulled {
+            time: hlc("2026-03-01T07:00:00Z"),
+            ..pulled(|changes| changes.full = true)
+        };
+        device.store().apply_pull(&first, first.time).unwrap();
+        device
+    }
+
+    fn restart(self) -> Self {
+        let Self { folder, client } = self;
+        drop(client);
+        let client = open(&folder);
+        Self { folder, client }
+    }
+
+    fn pull(&self, fill: impl FnOnce(&mut WorkspaceChanges)) -> Change {
+        let pulled = pulled(fill);
+        self.store().apply_pull(&pulled, pulled.time).unwrap()
+    }
+
+    fn queue(&self) -> Vec<Operation> {
+        self.store().pending(1000, usize::MAX).unwrap()
+    }
+
+    /// The commands made since `skip` operations.
+    fn commands(&self, skip: usize) -> Vec<Command> {
+        let queue = self.queue().into_iter().skip(skip);
+        queue.map(|operation| operation.command).collect()
+    }
+
+    fn accept_all(&self) {
+        let results: Vec<_> = self.queue().iter().map(|o| accepted(o.id)).collect();
+        self.store().settle(&results).unwrap();
+    }
+
+    fn add_project(&self, name: &str, parent_id: Option<Uuid>) -> Uuid {
+        self.create_project(WORKSPACE, new_project(name, parent_id))
+            .unwrap()
+    }
+
+    fn add_task(&self, title: &str) -> Uuid {
+        self.create_task(WORKSPACE, new_task(title)).unwrap()
+    }
+
+    fn add_subtask(&self, title: &str, parent: Uuid) -> Uuid {
+        let new = NewTask {
+            parent_task_id: Some(parent),
+            ..new_task(title)
+        };
+        self.create_task(WORKSPACE, new).unwrap()
+    }
+
+    fn titles(&self, query: TaskQuery) -> Vec<String> {
+        let tasks = self.tasks(query).unwrap().into_iter();
+        tasks.map(|view| view.task.title).collect()
+    }
+
+    fn found(&self, text: &str) -> BTreeSet<String> {
+        let hits = self.search(text.into(), 10).unwrap().into_iter();
+        hits.map(|hit| hit.task.task.title).collect()
+    }
+
+    /// Everything that a refused command must leave alone.
+    fn everything(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        let tasks = self.tasks(TaskQuery::default()).unwrap();
+        let of_tasks: Vec<_> = tasks
+            .iter()
+            .map(|view| {
+                let id = view.task.id;
+                (self.links(id).unwrap(), self.comments(id).unwrap())
+            })
+            .collect();
+        (
+            tasks,
+            of_tasks,
+            self.projects(WORKSPACE).unwrap(),
+            self.labels(WORKSPACE).unwrap(),
+            self.queue(),
+            self.pending_count().unwrap(),
+        )
+    }
+}
+
+fn pulled(fill: impl FnOnce(&mut WorkspaceChanges)) -> Pulled {
+    let member = |id, name: &str, deactivated_at| Member {
+        id,
+        user_id: id,
+        email: format!("{name}@example.com"),
+        display_name: name.into(),
+        role: Role::Member,
+        created_at: now(),
+        deactivated_at,
+    };
+    let mut changes = WorkspaceChanges {
+        workspace: Workspace {
+            id: WORKSPACE,
+            name: "Home".into(),
+            kind: WorkspaceKind::Shared,
+            created_at: now(),
+            updated_at: now(),
+        },
+        actor_id: ME,
+        full: false,
+        members: vec![
+            member(ME, "olive", None),
+            member(OTHER, "basil", None),
+            member(REMOVED, "thyme", Some(now())),
+        ],
+        bots: vec![Bot {
+            id: BOT,
+            workspace_id: WORKSPACE,
+            name: "Robot".into(),
+            created_at: now(),
+            updated_at: now(),
+        }],
+        projects: vec![],
+        labels: vec![],
+        tasks: vec![],
+        links: vec![],
+        comments: vec![],
+        deleted: vec![],
+    };
+    fill(&mut changes);
+    Pulled {
+        cursor: "next".into(),
+        time: hlc("2026-03-01T09:00:00Z"),
+        workspaces: vec![changes],
+        removed_workspace_ids: vec![],
+    }
+}
+
+fn accepted(id: Uuid) -> PushResult {
+    PushResult {
+        id,
+        rejection: None,
+    }
+}
+
+fn rejected(id: Uuid, code: &str) -> PushResult {
+    PushResult {
+        id,
+        rejection: Some(Rejection {
+            code: code.into(),
+            message: "no".into(),
+        }),
+    }
+}
+
+fn new_task(title: &str) -> NewTask {
+    NewTask {
+        title: title.into(),
+        project_id: None,
+        parent_task_id: None,
+        description_md: None,
+        priority: 4,
+        start_date: None,
+        start_time: None,
+        due_date: None,
+        due_time: None,
+        status: Status::Todo,
+        close_reason: None,
+        assignee_id: None,
+        delegate_id: None,
+        label_ids: vec![],
+        position: None,
+    }
+}
+
+fn new_project(name: &str, parent_id: Option<Uuid>) -> NewProject {
+    NewProject {
+        name: name.into(),
+        parent_id,
+        color: None,
+        icon: None,
+        position: None,
+    }
+}
+
+fn new_label(name: &str) -> NewLabel {
+    NewLabel {
+        name: name.into(),
+        color: None,
+        prompt: String::new(),
+        scope_project_ids: vec![],
+    }
+}
+
+fn waits(target_task_id: Uuid) -> NewLink {
+    NewLink {
+        kind: LinkKind::NextToStart,
+        target_task_id,
+    }
+}
+
+/// A task as the server sends it.
+fn server_task(id: u128, title: &str) -> Task {
+    Task {
+        id: Uuid::from_u128(id),
+        workspace_id: WORKSPACE,
+        project_id: None,
+        parent_task_id: None,
+        title: title.into(),
+        description_md: String::new(),
+        priority: 4,
+        start_date: None,
+        start_time: None,
+        due_date: None,
+        due_time: None,
+        status: Status::Todo,
+        close_reason: None,
+        closed_at: None,
+        closed_by: None,
+        assignee_id: OTHER,
+        delegate_id: None,
+        label_ids: vec![],
+        position: format!("K{id}x"),
+        created_by: OTHER,
+        created_at: now(),
+        updated_at: now(),
+    }
+}
+
+fn server_comment(id: u128, task: u128, author_id: Uuid) -> Comment {
+    Comment {
+        id: Uuid::from_u128(id),
+        workspace_id: WORKSPACE,
+        task_id: Uuid::from_u128(task),
+        author_id,
+        body_md: "Two litres".into(),
+        created_at: now(),
+        edited_at: None,
+    }
+}
+
+fn done() -> TaskEdit {
+    let reason = CloseReason {
+        kind: CloseKind::Completed,
+        url: None,
+        note: None,
+        other_task_id: None,
+    };
+    status(Status::Done, Some(reason))
+}
+
+fn status(status: Status, close_reason: Option<CloseReason>) -> TaskEdit {
+    TaskEdit::Status {
+        status,
+        close_reason,
+    }
+}
+
+fn duplicate_of(other: Uuid) -> TaskEdit {
+    let reason = CloseReason {
+        kind: CloseKind::Duplicate,
+        url: None,
+        note: None,
+        other_task_id: Some(other),
+    };
+    status(Status::Cancelled, Some(reason))
+}
+
+fn title(text: &str) -> Vec<TaskEdit> {
+    vec![TaskEdit::Title(text.into())]
+}
+
+fn put(project_id: Option<Uuid>, parent_task_id: Option<Uuid>, spot: Spot) -> Vec<TaskEdit> {
+    vec![TaskEdit::Move {
+        project_id,
+        parent_task_id,
+        spot,
+    }]
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T, Error>) -> String {
+    match result.unwrap_err() {
+        Error::Refused { code, .. } => code,
+        Error::NotFound => "not_found".into(),
+        error => panic!("{error}"),
+    }
+}
+
+#[test]
+fn an_offline_change_shows_at_once_and_survives_a_restart() {
+    let device = Device::new();
+    let id = device.add_task("Buy milk");
+    device.edit_task(id, title("Buy oat milk")).unwrap();
+    let comment = device.create_comment(id, "Two litres".into()).unwrap();
+
+    let shows = |device: &Device| {
+        let view = device.task(id).unwrap();
+        assert_eq!(view.task.title, "Buy oat milk");
+        assert_eq!(view.task.assignee_id, ME);
+        assert_eq!(view.task.created_at, now());
+        assert_eq!(device.comments(id).unwrap()[0].id, comment);
+        assert_eq!(device.pending_count().unwrap(), 3);
+    };
+    shows(&device);
+    let (queue, client_id) = (device.queue(), device.store().client_id());
+    let device = device.restart();
+    shows(&device);
+    assert_eq!(device.queue(), queue);
+    assert_eq!(device.store().client_id(), client_id);
+    assert!(queue.is_sorted_by(|a, b| a.time < b.time));
+
+    let store = &mut device.store();
+    assert_eq!(store.pending(2, usize::MAX).unwrap(), queue[..2]);
+    assert_eq!(store.pending(2, 1).unwrap(), queue[..1]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn local_rules_refuse_and_queue_nothing() {
+    let device = Device::new();
+    let shop = device
+        .create_label(WORKSPACE, new_label("Caf\u{e9}"))
+        .unwrap();
+    let garden = device.create_label(WORKSPACE, new_label("Garden")).unwrap();
+    let project = device.add_project("House", None);
+    let room = device.add_project("Room", Some(project));
+    let task = device.add_task("Paint");
+    let subtask = device.add_subtask("Buy paint", task);
+    let next = device.add_task("Move in");
+    device.create_link(task, waits(next)).unwrap();
+    device.edit_task(next, vec![duplicate_of(task)]).unwrap();
+    device.pull(|changes| {
+        changes.tasks = vec![server_task(50, "Of another person")];
+        changes.comments = vec![server_comment(51, 50, OTHER)];
+        changes.links = vec![TaskLink {
+            id: Uuid::from_u128(52),
+            workspace_id: WORKSPACE,
+            source_task_id: next,
+            target_task_id: task,
+            kind: LinkKind::SupersededBy,
+            created_at: now(),
+        }];
+    });
+    let before = device.everything();
+
+    let new = |change: fn(&mut NewTask)| {
+        let mut new = new_task("Sand");
+        change(&mut new);
+        code(device.create_task(WORKSPACE, new))
+    };
+    let edit = |id, edit| code(device.edit_task(id, vec![edit]));
+    let link = |source, kind, target_task_id| {
+        code(device.create_link(
+            source,
+            NewLink {
+                kind,
+                target_task_id,
+            },
+        ))
+    };
+    let day = Some(date(2026, 3, 1));
+    let cases = [
+        // Text and ranges.
+        ("invalid", new(|new| new.title = " \n".into())),
+        ("invalid", new(|new| new.priority = 5)),
+        ("invalid", new(|new| new.due_time = Some(now()))),
+        ("invalid", edit(task, TaskEdit::Title(String::new()))),
+        ("invalid", edit(task, TaskEdit::Priority(0))),
+        (
+            "invalid",
+            edit(
+                task,
+                TaskEdit::Start {
+                    date: None,
+                    time: Some(now()),
+                },
+            ),
+        ),
+        (
+            "invalid",
+            code(device.create_project(WORKSPACE, new_project("", None))),
+        ),
+        (
+            "invalid",
+            code(device.edit_project(project, vec![ProjectEdit::Name(" ".into())])),
+        ),
+        (
+            "invalid",
+            code(device.create_label(WORKSPACE, new_label(&"\u{e9}".repeat(256)))),
+        ),
+        ("invalid", code(device.create_comment(task, "\t".into()))),
+        // Label names.
+        (
+            "conflict",
+            code(device.create_label(WORKSPACE, new_label("CAF\u{c9}"))),
+        ),
+        (
+            "conflict",
+            code(device.edit_label(garden, vec![LabelEdit::Name("caf\u{e9}".into())])),
+        ),
+        // Statuses.
+        (
+            "invalid_transition",
+            edit(next, status(Status::InProgress, None)),
+        ),
+        ("invalid_transition", new(|new| new.status = Status::Error)),
+        (
+            "close_reason_required",
+            edit(task, status(Status::Done, None)),
+        ),
+        (
+            "close_reason_required",
+            new(|new| new.status = Status::Done),
+        ),
+        ("invalid", edit(task, duplicate_of(task))),
+        ("invalid_reference", edit(task, duplicate_of(UNKNOWN))),
+        // Trees and links.
+        (
+            "cycle",
+            code(device.edit_task(task, put(None, Some(subtask), Spot::Last))),
+        ),
+        (
+            "cycle",
+            code(device.edit_project(
+                project,
+                vec![ProjectEdit::Move {
+                    parent_id: Some(room),
+                    spot: Spot::First,
+                }],
+            )),
+        ),
+        ("cycle", link(next, LinkKind::NextToStart, task)),
+        ("cycle", link(task, LinkKind::NextToStart, task)),
+        ("invalid", link(task, LinkKind::ImplementedBy, task)),
+        ("not_found", link(UNKNOWN, LinkKind::ImplementedBy, task)),
+        (
+            "invalid_reference",
+            link(task, LinkKind::ImplementedBy, UNKNOWN),
+        ),
+        ("link_in_use", code(device.delete_link(Uuid::from_u128(52)))),
+        // References.
+        (
+            "invalid_reference",
+            new(|new| new.project_id = Some(UNKNOWN)),
+        ),
+        (
+            "invalid_reference",
+            new(|new| new.parent_task_id = Some(UNKNOWN)),
+        ),
+        (
+            "invalid_reference",
+            new(|new| new.assignee_id = Some(REMOVED)),
+        ),
+        ("invalid_reference", new(|new| new.assignee_id = Some(BOT))),
+        ("invalid_reference", new(|new| new.delegate_id = Some(ME))),
+        (
+            "invalid_reference",
+            new(|new| new.label_ids = vec![UNKNOWN]),
+        ),
+        (
+            "invalid_reference",
+            edit(task, TaskEdit::Labels(vec![shop, UNKNOWN])),
+        ),
+        (
+            "invalid_reference",
+            code(device.create_project(WORKSPACE, new_project("Attic", Some(UNKNOWN)))),
+        ),
+        (
+            "invalid_reference",
+            code(device.edit_label(shop, vec![LabelEdit::Scope(vec![UNKNOWN])])),
+        ),
+        // Comments of other people, and rows that are not there.
+        (
+            "not_the_author",
+            code(device.edit_comment(Uuid::from_u128(51), "Three litres".into())),
+        ),
+        ("not_found", code(device.edit_task(UNKNOWN, title("a")))),
+        ("not_found", code(device.delete_task(UNKNOWN))),
+        ("not_found", code(device.delete_comment(UNKNOWN))),
+        // One bad edit takes the whole call back.
+        (
+            "invalid",
+            code(device.edit_task(
+                task,
+                vec![
+                    TaskEdit::Title("Paint twice".into()),
+                    TaskEdit::Due {
+                        date: day,
+                        time: None,
+                    },
+                    TaskEdit::Priority(9),
+                ],
+            )),
+        ),
+    ];
+    for (i, (wanted, code)) in cases.into_iter().enumerate() {
+        assert_eq!(code, wanted, "case {i}");
+    }
+    assert_eq!(device.everything(), before);
+}
+
+#[test]
+fn local_cascades() {
+    let device = Device::new();
+    let house = device.add_project("House", None);
+    let room = device.add_project("Room", Some(house));
+    let task = device.add_task("Paint");
+    let child = device.add_subtask("Buy paint", task);
+    let leaf = device.add_subtask("Pick a colour", child);
+
+    // A move takes the subtasks along.
+    device
+        .edit_task(task, put(Some(room), None, Spot::Last))
+        .unwrap();
+    for id in [task, child, leaf] {
+        assert_eq!(device.task(id).unwrap().task.project_id, Some(room));
+    }
+
+    // Closing the last predecessor starts the draft, and only the draft.
+    let other = device.add_task("Clean");
+    let next = NewTask {
+        status: Status::Draft,
+        ..new_task("Move in")
+    };
+    let next = device.create_task(WORKSPACE, next).unwrap();
+    device.create_link(task, waits(next)).unwrap();
+    device.create_link(other, waits(next)).unwrap();
+    device.edit_task(other, vec![done()]).unwrap();
+    assert_eq!(device.task(next).unwrap().task.status, Status::Draft);
+    device.edit_task(task, vec![done()]).unwrap();
+    assert_eq!(device.task(next).unwrap().task.status, Status::Todo);
+    let closed = device.task(task).unwrap().task;
+    assert_eq!(
+        (closed.closed_at, closed.closed_by),
+        (Some(now()), Some(ME))
+    );
+
+    // Reopening clears the reason.
+    device
+        .edit_task(task, vec![status(Status::Todo, None)])
+        .unwrap();
+    let open = device.task(task).unwrap().task;
+    assert_eq!(
+        (open.close_reason, open.closed_at, open.closed_by),
+        (None, None, None)
+    );
+
+    // A deleted project hides its tree, and the links and comments of its tasks.
+    let comment = device.create_comment(leaf, "Blue".into()).unwrap();
+    assert_eq!(device.found("blue").len(), 1);
+    device.delete_project(house).unwrap();
+    assert_eq!(device.projects(WORKSPACE).unwrap(), []);
+    assert_eq!(device.titles(TaskQuery::default()), ["Clean", "Move in"]);
+    assert_eq!(device.task(leaf), Err(Error::NotFound));
+    assert_eq!(device.links(next).unwrap().len(), 1);
+    assert_eq!(device.found("blue").len(), 0);
+    let gone = device.edit_comment(comment, "Red".into());
+    assert_eq!(gone, Err(Error::NotFound));
+}
+
+#[test]
+fn a_view_leaves_out_deleted_labels_and_greys_out_the_others() {
+    let device = Device::new();
+    let house = device.add_project("House", None);
+    let room = device.add_project("Room", Some(house));
+    let scoped = NewLabel {
+        scope_project_ids: vec![house],
+        ..new_label("Scoped")
+    };
+    let scoped = device.create_label(WORKSPACE, scoped).unwrap();
+    let shop = device.create_label(WORKSPACE, new_label("Shop")).unwrap();
+    let task = NewTask {
+        label_ids: vec![shop, scoped],
+        ..new_task("Paint")
+    };
+    let task = device.create_task(WORKSPACE, task).unwrap();
+    let view = device.task(task).unwrap();
+    assert_eq!(view.task.label_ids, [scoped, shop]);
+    assert_eq!(view.out_of_scope_label_ids, [scoped]);
+    device
+        .edit_task(task, put(Some(room), None, Spot::Last))
+        .unwrap();
+    let view = device.task(task).unwrap();
+    assert_eq!(view.out_of_scope_label_ids, Vec::<Uuid>::new());
+
+    device.delete_label(shop).unwrap();
+    assert_eq!(device.task(task).unwrap().task.label_ids, [scoped]);
+    // The label that is gone does not take the task or its other edits along.
+    device.edit_task(task, title("Paint twice")).unwrap();
+    device.pull(|_| ());
+    let view = device.task(task).unwrap().task;
+    assert_eq!(
+        (view.title.as_str(), view.label_ids),
+        ("Paint twice", vec![scoped])
+    );
+}
+
+#[test]
+fn a_text_that_no_request_can_hold_is_refused() {
+    let device = Device::new();
+    let task = device.add_task("a");
+    let before = device.everything();
+    let comment = |bytes| device.create_comment(task, "a".repeat(bytes));
+    assert_eq!(code(comment(1_500_000)), "too_large");
+    assert_eq!(device.everything(), before);
+    comment(1_400_000).unwrap();
+}
+
+#[test]
+fn a_nul_character_is_refused_and_its_escape_is_text() {
+    let device = Device::new();
+    let task = device.add_task("a \\u0000 and \\\\u0000");
+    let before = device.everything();
+    for text in ["\0", "a\0", "\\\0", "\n\\\\\0"] {
+        let mut described = new_task("b");
+        described.description_md = Some(text.into());
+        let mut colored = new_label("b");
+        colored.color = Some(text.into());
+        let reason = CloseReason {
+            kind: CloseKind::Completed,
+            url: None,
+            note: Some(text.into()),
+            other_task_id: None,
+        };
+        for refused in [
+            code(device.create_task(WORKSPACE, described)),
+            code(device.create_label(WORKSPACE, colored)),
+            code(device.edit_task(task, title(&format!("b{text}")))),
+            code(device.edit_task(task, vec![status(Status::Done, Some(reason))])),
+            code(device.create_comment(task, format!("b{text}"))),
+        ] {
+            assert_eq!(refused, "invalid", "{text:?}");
+        }
+    }
+    assert_eq!(device.everything(), before);
+}
+
+#[test]
+fn a_superseded_by_link_goes_with_its_reason() {
+    let link = |id: u128, source, target_task_id| TaskLink {
+        id: Uuid::from_u128(id),
+        workspace_id: WORKSPACE,
+        source_task_id: source,
+        target_task_id,
+        kind: LinkKind::SupersededBy,
+        created_at: now(),
+    };
+    let device = Device::new();
+    let [reopened, corrected, first, second] = ["a", "b", "c", "d"].map(|t| device.add_task(t));
+    for task in [reopened, corrected] {
+        device.edit_task(task, vec![duplicate_of(first)]).unwrap();
+    }
+    device.pull(|changes| {
+        changes.links = vec![link(50, reopened, first), link(51, corrected, first)];
+    });
+    assert_eq!(device.links(first).unwrap().len(), 2);
+
+    let edit = status(Status::Todo, None);
+    device.edit_task(reopened, vec![edit]).unwrap();
+    assert_eq!(device.links(reopened).unwrap(), []);
+    assert_eq!(device.links(first).unwrap().len(), 1);
+
+    device
+        .edit_task(corrected, vec![duplicate_of(second)])
+        .unwrap();
+    assert_eq!(device.links(first).unwrap(), []);
+    // The server makes the new one.
+    assert_eq!(device.links(corrected).unwrap(), []);
+}
+
+#[test]
+fn a_corrected_reason_keeps_who_closed_the_task_and_when() {
+    let device = Device::new();
+    let other = device.add_task("a");
+    let mut closed = server_task(50, "b");
+    closed.status = Status::Cancelled;
+    let TaskEdit::Status { close_reason, .. } = duplicate_of(other) else {
+        unreachable!()
+    };
+    closed.close_reason = close_reason;
+    let long_ago = "2026-01-01T08:00:00Z".parse().unwrap();
+    (closed.closed_at, closed.closed_by) = (Some(long_ago), Some(OTHER));
+    let id = closed.id;
+    device.pull(|changes| changes.tasks = vec![closed]);
+
+    let reason = CloseReason {
+        kind: CloseKind::WontDo,
+        url: None,
+        note: Some("too late".into()),
+        other_task_id: None,
+    };
+    let edit = status(Status::Cancelled, Some(reason.clone()));
+    device.edit_task(id, vec![edit]).unwrap();
+    let task = device.task(id).unwrap().task;
+    assert_eq!(task.close_reason, Some(reason));
+    assert_eq!(
+        (task.closed_at, task.closed_by),
+        (Some(long_ago), Some(OTHER))
+    );
+}
+
+#[test]
+fn project_and_label_edits() {
+    let device = Device::new();
+    let project = device.add_project("House", None);
+    let edits = vec![
+        ProjectEdit::Name("Home".into()),
+        ProjectEdit::Color(Some("red".into())),
+        ProjectEdit::Icon(Some("house".into())),
+        ProjectEdit::Archived(true),
+    ];
+    device.edit_project(project, edits).unwrap();
+    let shown = device.project(project).unwrap();
+    assert_eq!(shown.name, "Home");
+    assert_eq!(
+        (shown.color.as_deref(), shown.icon.as_deref()),
+        (Some("red"), Some("house"))
+    );
+    assert!(shown.archived_at.is_some());
+    // Archiving again keeps the first time.
+    device
+        .edit_project(project, vec![ProjectEdit::Archived(true)])
+        .unwrap();
+    assert_eq!(
+        device.project(project).unwrap().archived_at,
+        shown.archived_at
+    );
+    let edits = vec![
+        ProjectEdit::Color(None),
+        ProjectEdit::Icon(None),
+        ProjectEdit::Archived(false),
+    ];
+    device.edit_project(project, edits).unwrap();
+    let shown = device.project(project).unwrap();
+    assert_eq!(
+        (shown.color, shown.icon, shown.archived_at),
+        (None, None, None)
+    );
+
+    let label = device.create_label(WORKSPACE, new_label("Shop")).unwrap();
+    let edits = vec![
+        LabelEdit::Name("shop".into()),
+        LabelEdit::Color(Some("blue".into())),
+        LabelEdit::Prompt("Buy it".into()),
+        LabelEdit::Scope(vec![project]),
+    ];
+    device.edit_label(label, edits).unwrap();
+    let shown = device.labels(WORKSPACE).unwrap().remove(0);
+    assert_eq!(
+        (shown.name.as_str(), shown.prompt.as_str()),
+        ("shop", "Buy it")
+    );
+    assert_eq!(
+        (shown.color.as_deref(), shown.scope_project_ids),
+        (Some("blue"), vec![project])
+    );
+    let edits = vec![LabelEdit::Color(None), LabelEdit::Scope(vec![])];
+    device.edit_label(label, edits).unwrap();
+    let shown = device.labels(WORKSPACE).unwrap().remove(0);
+    assert_eq!((shown.color, shown.scope_project_ids), (None, vec![]));
+}
+
+#[test]
+fn a_repeated_link_is_the_same_link() {
+    let device = Device::new();
+    let (a, b) = (device.add_task("a"), device.add_task("b"));
+    let link = device.create_link(a, waits(b)).unwrap();
+    let queued = device.pending_count().unwrap();
+    assert_eq!(device.create_link(a, waits(b)), Ok(link));
+    assert_eq!(device.pending_count().unwrap(), queued);
+    device.delete_link(link).unwrap();
+    assert_eq!(device.links(a).unwrap(), []);
+    assert!(matches!(
+        device.commands(queued as usize)[..],
+        [Command::DeleteLink { task_id, .. }] if task_id == a
+    ));
+}
+
+#[test]
+#[allow(clippy::many_single_char_names)]
+fn spots_give_the_wanted_order() {
+    let device = Device::new();
+    let [a, b, c] = ["a", "b", "c"].map(|title| device.add_task(title));
+    let order = || device.titles(TaskQuery::default()).join("");
+    let spot = |id, spot| device.edit_task(id, put(None, None, spot));
+    assert_eq!(order(), "abc");
+    spot(c, Spot::First).unwrap();
+    assert_eq!(order(), "cab");
+    spot(c, Spot::After(a)).unwrap();
+    assert_eq!(order(), "acb");
+    spot(a, Spot::Last).unwrap();
+    assert_eq!(order(), "cba");
+    spot(c, Spot::After(a)).unwrap();
+    assert_eq!(order(), "bac");
+    for unknown in [UNKNOWN, b] {
+        assert_eq!(code(spot(b, Spot::After(unknown))), "invalid_reference");
+    }
+
+    let [x, _, z] = ["x", "y", "z"].map(|name| device.add_project(name, None));
+    let first = ProjectEdit::Move {
+        parent_id: None,
+        spot: Spot::First,
+    };
+    device.edit_project(z, vec![first]).unwrap();
+    let names = || -> String {
+        let projects = device.projects(WORKSPACE).unwrap().into_iter();
+        projects.map(|project| project.name).collect()
+    };
+    assert_eq!(names(), "zxy");
+    let into = ProjectEdit::Move {
+        parent_id: Some(x),
+        spot: Spot::After(z),
+    };
+    assert_eq!(
+        code(device.edit_project(z, vec![into])),
+        "invalid_reference"
+    );
+}
+
+#[test]
+fn a_reorder_sends_only_the_position() {
+    let device = Device::new();
+    let project = device.add_project("House", None);
+    let [a, b] = ["a", "b"].map(|title| device.add_task(title));
+    let child = device.add_subtask("c", a);
+    let sent = |id, edits| {
+        let queued = device.queue().len();
+        device.edit_task(id, edits).unwrap();
+        let [Command::UpdateTask { fields, .. }] = &device.commands(queued)[..] else {
+            panic!("one update");
+        };
+        assert!(fields.position.is_some());
+        TaskPatch {
+            position: None,
+            ..fields.clone()
+        }
+    };
+    let nothing = TaskPatch::default();
+    assert_eq!(sent(b, put(None, None, Spot::First)), nothing);
+    // The parent decides the project, so a wrong one does not matter.
+    assert_eq!(
+        sent(child, put(Some(project), Some(a), Spot::First)),
+        nothing
+    );
+    let parent = |parent| TaskPatch {
+        parent_task_id: Some(parent),
+        ..nothing.clone()
+    };
+    assert_eq!(
+        sent(b, put(Some(project), Some(a), Spot::Last)),
+        parent(Some(a))
+    );
+    let home = TaskPatch {
+        project_id: Some(Some(project)),
+        ..parent(None)
+    };
+    assert_eq!(sent(b, put(Some(project), None, Spot::Last)), home);
+
+    let queued = device.queue().len();
+    let last = ProjectEdit::Move {
+        parent_id: None,
+        spot: Spot::Last,
+    };
+    device.edit_project(project, vec![last]).unwrap();
+    assert!(matches!(
+        &device.commands(queued)[..],
+        [Command::UpdateProject { fields, .. }] if fields.parent_id.is_none()
+    ));
+}
+
+#[test]
+fn an_edit_call_queues_one_operation_per_edit() {
+    let device = Device::new();
+    let id = device.add_task("Buy milk");
+    let day = date(2026, 3, 1);
+    let due = TaskEdit::Due {
+        date: Some(day),
+        time: None,
+    };
+    let edits = vec![TaskEdit::Title("Buy oat milk".into()), due, done()];
+    device.edit_task(id, edits).unwrap();
+    let update = |fields| Command::UpdateTask { id, fields };
+    let nothing = TaskPatch::default();
+    let TaskEdit::Status { close_reason, .. } = done() else {
+        unreachable!()
+    };
+    assert_eq!(
+        device.commands(1),
+        [
+            update(TaskPatch {
+                title: Some("Buy oat milk".into()),
+                ..nothing.clone()
+            }),
+            update(TaskPatch {
+                due_date: Some(Some(day)),
+                due_time: Some(None),
+                ..nothing.clone()
+            }),
+            update(TaskPatch {
+                status: Some(Status::Done),
+                close_reason,
+                ..nothing
+            }),
+        ]
+    );
+}
+
+#[test]
+fn a_pull_keeps_unsent_changes_on_top() {
+    let device = Device::new();
+    let id = Uuid::from_u128(50);
+    device.pull(|changes| changes.tasks = vec![server_task(50, "Buy milk")]);
+    device.edit_task(id, title("Buy oat milk")).unwrap();
+    let pull = || {
+        device.pull(|changes| {
+            changes.tasks = vec![Task {
+                priority: 1,
+                ..server_task(50, "Buy soy milk")
+            }];
+        })
+    };
+    // The same pull again gives the same rows.
+    for _ in 0..2 {
+        pull();
+        let task = device.task(id).unwrap().task;
+        assert_eq!((task.title.as_str(), task.priority), ("Buy oat milk", 1));
+        assert_eq!(device.pending_count().unwrap(), 1);
+    }
+
+    // The task goes away under the edit, and the pull names it twice.
+    let comment = device.create_comment(id, "Two litres".into()).unwrap();
+    let kind = EntityKind::Task;
+    for _ in 0..2 {
+        device.pull(|changes| changes.deleted = vec![Deleted { kind, id }; 2]);
+        assert_eq!(device.task(id), Err(Error::NotFound));
+        assert!(device.found("milk").is_empty());
+        assert!(device.found("litres").is_empty());
+    }
+    let queue = device.queue();
+    assert_eq!(queue.len(), 2);
+    let gone = [
+        rejected(queue[0].id, "deleted"),
+        rejected(queue[1].id, "not_found"),
+    ];
+    device.store().settle(&gone).unwrap();
+    let kept = device.rejections().unwrap();
+    assert!(kept[0].command.contains("Buy oat milk"));
+    assert_eq!(
+        (kept[1].item.id, kept[1].code.as_str()),
+        (comment, "not_found")
+    );
+    assert!(kept[1].command.contains("Two litres"));
+}
+
+#[test]
+fn a_row_that_the_server_has_already_shows_once() {
+    let device = Device::new();
+    let id = device.add_task("Buy milk");
+    let row = Task {
+        id,
+        ..server_task(50, "Buy milk")
+    };
+    device.pull(|changes| changes.tasks = vec![row]);
+    let task = device.task(id).unwrap().task;
+    assert_eq!((task.position.as_str(), task.created_by), ("K50x", OTHER));
+    assert_eq!(device.titles(TaskQuery::default()).len(), 1);
+    assert_eq!(device.pending_count().unwrap(), 1);
+}
+
+#[test]
+fn a_rejection_rolls_the_view_back_and_is_kept() {
+    let device = Device::new();
+    let id = Uuid::from_u128(50);
+    device.pull(|changes| changes.tasks = vec![server_task(50, "Buy milk")]);
+    device
+        .edit_task(
+            id,
+            vec![
+                TaskEdit::Title("Buy oat milk".into()),
+                TaskEdit::Priority(1),
+            ],
+        )
+        .unwrap();
+    let queue = device.queue();
+    let results = [rejected(queue[0].id, "invalid"), accepted(queue[1].id)];
+    let change = device.store().settle(&results).unwrap();
+    let item = Item {
+        kind: EntityKind::Task,
+        id,
+    };
+    assert_eq!(change.items, [item]);
+    assert!(change.rejected);
+    // The same answer again changes nothing.
+    let again = device.store().settle(&results).unwrap();
+    assert_eq!(again, Change::default());
+
+    let device = device.restart();
+    let task = device.task(id).unwrap().task;
+    assert_eq!((task.title.as_str(), task.priority), ("Buy milk", 1));
+    assert_eq!(device.pending_count().unwrap(), 0);
+    let kept = device.rejections().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (
+            kept[0].id,
+            kept[0].workspace_id,
+            kept[0].item,
+            kept[0].code.as_str()
+        ),
+        (queue[0].id, WORKSPACE, item, "invalid")
+    );
+    assert!(kept[0].command.contains("Buy oat milk"));
+    device.pull(|changes| changes.full = true);
+    assert_eq!(device.rejections().unwrap(), kept);
+
+    device.dismiss_rejection(kept[0].id).unwrap();
+    assert_eq!(device.rejections().unwrap(), []);
+    assert_eq!(device.dismiss_rejection(kept[0].id), Err(Error::NotFound));
+}
+
+#[test]
+fn a_refused_operation_takes_its_dependants_out_of_the_view_only_when_they_need_it() {
+    let device = Device::new();
+    let project = device.add_project("House", None);
+    let label = device.create_label(WORKSPACE, new_label("Shop")).unwrap();
+    let inside = NewTask {
+        project_id: Some(project),
+        ..new_task("Paint")
+    };
+    let inside = device.create_task(WORKSPACE, inside).unwrap();
+    device.add_subtask("Buy paint", inside);
+    device.edit_task(inside, title("Paint twice")).unwrap();
+    let labelled = NewTask {
+        label_ids: vec![label],
+        ..new_task("Buy milk")
+    };
+    let labelled = device.create_task(WORKSPACE, labelled).unwrap();
+    // It moves a task that shows into the project, with a subtask that follows.
+    let moved = device.add_task("Clean");
+    let follows = device.add_subtask("Buy soap", moved);
+    device
+        .edit_task(moved, put(Some(project), None, Spot::Last))
+        .unwrap();
+
+    let queue = device.queue();
+    let refused = [
+        rejected(queue[0].id, "x"),
+        rejected(queue[1].id, "conflict"),
+    ];
+    device.store().settle(&refused).unwrap();
+    assert_eq!(
+        device.titles(TaskQuery::default()),
+        ["Buy milk", "Clean", "Buy soap"]
+    );
+    assert_eq!(
+        device.task(labelled).unwrap().task.label_ids,
+        Vec::<Uuid>::new()
+    );
+    assert_eq!(device.task(follows).unwrap().task.project_id, None);
+    // The server decides about the others, so they stay in the queue.
+    assert_eq!(device.queue(), queue[2..]);
+}
+
+#[test]
+fn sent_operations_show_until_the_pull() {
+    let device = Device::new();
+    let id = device.add_task("Buy milk");
+    device.accept_all();
+    let device = device.restart();
+    assert_eq!(device.task(id).unwrap().task.title, "Buy milk");
+    assert_eq!(device.pending_count().unwrap(), 0);
+    assert_eq!(device.queue(), []);
+
+    // A new edit goes on top of the row that the server does not know yet.
+    device.edit_task(id, title("Buy oat milk")).unwrap();
+    let mut row = Task {
+        id,
+        ..server_task(50, "Buy milk")
+    };
+    row.position = "V".into();
+    device.pull(|changes| changes.tasks = vec![row]);
+    assert_eq!(device.titles(TaskQuery::default()), ["Buy oat milk"]);
+    device.accept_all();
+    // The answer without the row ends what was sent.
+    device.pull(|_| ());
+    assert_eq!(device.titles(TaskQuery::default()), ["Buy milk"]);
+    assert_eq!(device.store().cursor().unwrap(), "next");
+}
+
+#[test]
+fn a_full_snapshot_drops_rows_the_server_lost() {
+    let device = Device::new();
+    device.pull(|changes| {
+        changes.tasks = vec![server_task(50, "Buy milk"), server_task(51, "Clean")];
+        changes.comments = vec![server_comment(52, 50, OTHER)];
+    });
+    let mine = device.add_task("Paint");
+    let change = device.pull(|changes| {
+        changes.full = true;
+        changes.tasks = vec![server_task(51, "Clean")];
+    });
+    assert_eq!(device.titles(TaskQuery::default()), ["Clean", "Paint"]);
+    assert!(device.task(mine).is_ok());
+    assert!(device.found("milk").is_empty());
+    let item = |kind, id| Item {
+        kind,
+        id: Uuid::from_u128(id),
+    };
+    // Rows that are the same as before are not in the change.
+    assert_eq!(
+        change.items,
+        [item(EntityKind::Task, 50), item(EntityKind::Comment, 52)]
+    );
+}
+
+#[test]
+fn a_removed_workspace_leaves_its_text_in_the_rejections() {
+    let device = Device::new();
+    device.pull(|changes| changes.tasks = vec![server_task(50, "Buy milk")]);
+    device
+        .edit_task(Uuid::from_u128(50), title("Buy oat milk"))
+        .unwrap();
+    device.add_task("Paint");
+    let gone = Pulled {
+        workspaces: vec![],
+        removed_workspace_ids: vec![WORKSPACE],
+        ..pulled(|_| ())
+    };
+    for again in [false, true] {
+        let change = device.store().apply_pull(&gone, gone.time).unwrap();
+        assert_eq!(change.rejected, !again);
+        assert_eq!(device.tasks(TaskQuery::default()).unwrap(), []);
+        assert_eq!(device.workspaces().unwrap(), []);
+        assert_eq!(device.members(WORKSPACE).unwrap(), []);
+        assert_eq!(device.me(WORKSPACE).unwrap(), None);
+        assert_eq!(device.pending_count().unwrap(), 0);
+        let count = "SELECT count(*) FROM entities";
+        let rows: u32 = device
+            .store()
+            .db()
+            .query_row(count, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        let kept = device.rejections().unwrap();
+        assert!(kept.iter().all(|kept| kept.code == "not_found"));
+        assert!(kept[0].command.contains("Buy oat milk"));
+        assert!(kept[1].command.contains("Paint"));
+    }
+    assert_eq!(
+        device.create_task(WORKSPACE, new_task("Clean")),
+        Err(Error::NotFound)
+    );
+}
+
+#[test]
+fn the_clock_recovers_after_a_wrong_date() {
+    let device = Device::new();
+    device.store().now = || "2099-01-01T00:00:00Z".parse().unwrap();
+    device.add_task("From 2099");
+    device.add_task("Also from 2099");
+    let ahead = hlc("2099-01-01T00:00:00Z");
+    assert_eq!(device.queue()[0].time, ahead);
+
+    // The date is right again, but the clock never goes back on its own.
+    device.store().now = now;
+    device.add_task("Later");
+    assert!(device.queue()[2].time > ahead);
+
+    let server = hlc("2026-03-01T09:00:00Z");
+    device.pull(|_| ());
+    assert!(
+        device
+            .queue()
+            .iter()
+            .all(|operation| operation.time == server)
+    );
+    assert_eq!(
+        device.titles(TaskQuery::default()),
+        ["From 2099", "Also from 2099", "Later"]
+    );
+    // A clock that is behind the server catches up.
+    device.add_task("After the pull");
+    assert_eq!(device.queue()[3].time, HlcTime(server.0 + 1));
+}
+
+#[test]
+fn search_finds_words_by_prefix_and_without_accents() {
+    let device = Device::new();
+    let id = device.add_task("Acheter du caf\u{e9} moulu");
+    device.add_task("Paint");
+    device
+        .edit_task(
+            id,
+            vec![TaskEdit::Description("Chez l'\u{e9}picier".into())],
+        )
+        .unwrap();
+    let comment = device.create_comment(id, "Deux paquets".into()).unwrap();
+    let title = BTreeSet::from(["Acheter du caf\u{e9} moulu".to_owned()]);
+    for text in [
+        "cafe",
+        "CAF\u{c9}",
+        "ach mou",
+        "epic",
+        "l'epicier",
+        "paquet",
+        "cafe\u{301}",
+    ] {
+        assert_eq!(device.found(text), title, "{text}");
+    }
+    for text in ["oulu", "cafe paint", "d'epicier"] {
+        assert!(device.found(text).is_empty(), "{text}");
+    }
+    let hits = device.search("deux".into(), 10).unwrap();
+    assert_eq!(hits[0].comment.as_ref().unwrap().id, comment);
+    assert_eq!(device.search("a".into(), 1).unwrap().len(), 1);
+
+    device
+        .edit_task(id, self::title("Acheter du th\u{e9}"))
+        .unwrap();
+    assert!(device.found("cafe").is_empty());
+    device.delete_task(id).unwrap();
+    assert!(device.found("the").is_empty() && device.found("deux").is_empty());
+}
+
+#[test]
+fn search_takes_any_text() {
+    let device = Device::new();
+    let all = device.add_task("Rock AND roll (live) \"now\" \u{1f389} 100%");
+    for text in [
+        "\"",
+        "\"\"",
+        "*",
+        "(",
+        ")",
+        "^",
+        "-",
+        ":",
+        "",
+        " ",
+        "\u{1f389}",
+        "\0",
+        "\u{301}",
+        "\u{24b6}",
+        "NEAR(",
+        "title:",
+        "%",
+    ] {
+        device.search(text.into(), 10).unwrap();
+    }
+    for text in [
+        "AND",
+        "AND roll",
+        "(live)",
+        "\"now\"",
+        "\"now",
+        "live*",
+        "\u{1f389} rock",
+        "rock\0roll",
+        "100%",
+        "rock \u{24b6}",
+    ] {
+        assert_eq!(
+            device.search(text.into(), 10).unwrap()[0].task.task.id,
+            all,
+            "{text}"
+        );
+    }
+    for text in ["", "*", "\u{1f389}", "NOT", "title:rock"] {
+        assert!(device.found(text).is_empty(), "{text}");
+    }
+}
+
+/// Reads the client while it hears a change.
+struct Ear {
+    client: Weak<Client>,
+    heard: Mutex<Vec<(Change, u32)>>,
+}
+
+impl Listener for Ear {
+    fn changed(&self, change: Change) {
+        let client = self.client.upgrade().unwrap();
+        // Neither the store nor the list of listeners is locked.
+        client.unsubscribe(1000);
+        let pending = client.pending_count().unwrap();
+        self.heard.lock().unwrap().push((change, pending));
+    }
+}
+
+#[test]
+fn listeners_hear_each_transaction_once() {
+    let device = Device::new();
+    let ear = Arc::new(Ear {
+        client: Arc::downgrade(&device.client),
+        heard: Mutex::default(),
+    });
+    let heard = || std::mem::take(&mut *ear.heard.lock().unwrap());
+    let subscription = device.subscribe(ear.clone());
+    let id = device.add_task("Buy milk");
+    let item = Item {
+        kind: EntityKind::Task,
+        id,
+    };
+    let change = Change {
+        items: vec![item],
+        rejected: false,
+    };
+    assert_eq!(heard(), [(change.clone(), 1)]);
+    let edits = vec![
+        TaskEdit::Title("Buy oat milk".into()),
+        TaskEdit::Priority(1),
+    ];
+    device.edit_task(id, edits).unwrap();
+    assert_eq!(heard(), [(change, 3)]);
+
+    // A refused command says nothing.
+    device.edit_task(id, title("")).unwrap_err();
+    device.edit_task(id, vec![]).unwrap();
+    assert_eq!(heard(), []);
+
+    let first = device.queue()[0].id;
+    device
+        .store()
+        .settle(&[rejected(first, "invalid")])
+        .unwrap();
+    device
+        .dismiss_rejection(device.rejections().unwrap()[0].id)
+        .unwrap();
+    let dismissed = Change {
+        items: vec![],
+        rejected: true,
+    };
+    assert_eq!(heard(), [(dismissed, 2)]);
+
+    device.unsubscribe(subscription);
+    device.add_task("Paint");
+    assert_eq!(heard(), []);
+}
+
+#[test]
+fn a_panic_does_not_lock_the_client_out() {
+    let device = Device::new();
+    let client = device.client.clone();
+    let panicked = std::thread::spawn(move || {
+        let mut store = client.store();
+        let _ = store.write(|write| -> Result<(), Error> {
+            write
+                .run(WORKSPACE, &Command::DeleteTask { id: UNKNOWN })
+                .unwrap_err();
+            panic!("on purpose");
+        });
+    })
+    .join();
+    assert!(panicked.is_err());
+    device.add_task("Buy milk");
+    assert_eq!(device.pending_count().unwrap(), 1);
+}
+
+#[test]
+fn a_store_of_a_newer_app_does_not_open() {
+    let device = Device::new();
+    let version = "PRAGMA user_version = 1000";
+    device.store().db().execute_batch(version).unwrap();
+    let path = device.folder.path().join("dorure.db").display().to_string();
+    let opened = Client::open(path, "http://localhost".into(), "dct_a".into());
+    assert!(matches!(opened, Err(Error::Storage { .. })));
+}
+
+#[test]
+fn task_queries() {
+    let device = Device::new();
+    let project = device.add_project("House", None);
+    let a = NewTask {
+        project_id: Some(project),
+        due_date: Some(date(2026, 3, 2)),
+        delegate_id: Some(BOT),
+        ..new_task("a")
+    };
+    let a = device.create_task(WORKSPACE, a).unwrap();
+    device.add_subtask("b", a);
+    let c = NewTask {
+        assignee_id: Some(OTHER),
+        due_date: Some(date(2026, 3, 1)),
+        ..new_task("c")
+    };
+    let c = device.create_task(WORKSPACE, c).unwrap();
+    device.edit_task(c, vec![done()]).unwrap();
+    let all = TaskQuery::default;
+    let found = |query| device.titles(query).join("");
+    assert_eq!(found(all()), "cab");
+    assert_eq!(
+        found(TaskQuery {
+            workspace_id: Some(WORKSPACE),
+            ..all()
+        }),
+        "cab"
+    );
+    assert_eq!(
+        found(TaskQuery {
+            workspace_id: Some(UNKNOWN),
+            ..all()
+        }),
+        ""
+    );
+    assert_eq!(
+        found(TaskQuery {
+            project_id: Some(project),
+            ..all()
+        }),
+        "ab"
+    );
+    assert_eq!(
+        found(TaskQuery {
+            inbox: true,
+            ..all()
+        }),
+        "c"
+    );
+    assert_eq!(
+        found(TaskQuery {
+            parent_task_id: Some(a),
+            ..all()
+        }),
+        "b"
+    );
+    assert_eq!(
+        found(TaskQuery {
+            statuses: vec![Status::Done, Status::Draft],
+            ..all()
+        }),
+        "c"
+    );
+    assert_eq!(
+        found(TaskQuery {
+            assignee_id: Some(OTHER),
+            ..all()
+        }),
+        "c"
+    );
+    assert_eq!(
+        found(TaskQuery {
+            delegate_id: Some(BOT),
+            ..all()
+        }),
+        "a"
+    );
+    assert_eq!(
+        found(TaskQuery {
+            due_by: Some(date(2026, 3, 1)),
+            ..all()
+        }),
+        "c"
+    );
+}
+
+/// Its timings show with `cargo nextest run --release -p dorure-core large --no-capture`.
+#[test]
+fn a_large_store_answers_right() {
+    let device = Device::new();
+    let mut projects = Vec::new();
+    for n in 0..50 {
+        projects.push(device.add_project(&format!("Project {n}"), None));
+    }
+    device.accept_all();
+    let rows = |changes: &mut WorkspaceChanges| {
+        changes.full = true;
+        changes.projects = device.projects(WORKSPACE).unwrap();
+        changes.tasks = (0..5000)
+            .map(|n| Task {
+                project_id: Some(projects[n % 50]),
+                description_md: "Two litres of milk from the shop. ".repeat(10),
+                ..server_task(1000 + n as u128, &format!("Task {n}"))
+            })
+            .collect();
+    };
+    let time = |what: &str, start: Instant| eprintln!("{what}: {:?}", start.elapsed());
+    let snapshot = pulled(rows);
+    let start = Instant::now();
+    device.store().apply_pull(&snapshot, snapshot.time).unwrap();
+    time("first pull", start);
+
+    let id = |n: u128| Uuid::from_u128(1000 + n);
+    device.edit_task(id(0), title("warm up")).unwrap();
+    for n in 1..100 {
+        let start = Instant::now();
+        device.edit_task(id(n), title("Buy oat milk")).unwrap();
+        if n == 1 {
+            time("one edit", start);
+        }
+    }
+    let start = Instant::now();
+    let query = TaskQuery {
+        project_id: Some(projects[0]),
+        ..TaskQuery::default()
+    };
+    let tasks = device.tasks(query).unwrap();
+    time("tasks of a project", start);
+    assert_eq!(tasks.len(), 100);
+    let start = Instant::now();
+    let hits = device.search("milk".into(), 50).unwrap();
+    time("search", start);
+    assert_eq!(hits.len(), 50);
+
+    let start = Instant::now();
+    let change = device.pull(|changes| changes.tasks = vec![server_task(1001, "Task 1")]);
+    time("rebase with 100 operations", start);
+    assert_eq!(change.items.len(), 1);
+    assert_eq!(device.pending_count().unwrap(), 100);
+    assert_eq!(device.task(id(1)).unwrap().task.title, "Buy oat milk");
+}

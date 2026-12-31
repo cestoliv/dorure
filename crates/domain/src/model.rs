@@ -138,6 +138,36 @@ impl TokenKind {
     }
 }
 
+/// The `entity_type` of an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub enum EntityKind {
+    Workspace,
+    Member,
+    Bot,
+    Project,
+    Label,
+    Task,
+    Link,
+    Comment,
+}
+
+impl EntityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Member => "member",
+            Self::Bot => "bot",
+            Self::Project => "project",
+            Self::Label => "label",
+            Self::Task => "task",
+            Self::Link => "link",
+            Self::Comment => "comment",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -473,7 +503,7 @@ pub struct NewProject {
     pub position: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectPatch {
@@ -547,7 +577,7 @@ pub struct NewTask {
     pub position: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TaskPatch {
@@ -664,7 +694,7 @@ pub struct NewLabel {
     pub scope_project_ids: Vec<Uuid>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct LabelPatch {
@@ -797,6 +827,14 @@ mod tests {
             TokenKind::Cli => "cli",
             TokenKind::Personal => "personal",
             TokenKind::Bot => "bot",
+            EntityKind::Workspace => "workspace",
+            EntityKind::Member => "member",
+            EntityKind::Bot => "bot",
+            EntityKind::Project => "project",
+            EntityKind::Label => "label",
+            EntityKind::Task => "task",
+            EntityKind::Link => "link",
+            EntityKind::Comment => "comment",
         }
     }
 

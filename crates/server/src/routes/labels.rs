@@ -88,7 +88,8 @@ async fn set_scope(
     Ok(())
 }
 
-/// Replaces the labels of a task. A deleted label can stay, but not be added.
+/// Replaces the labels of a task. A deleted label can stay, but not be added. A device can have
+/// missed that a label is gone, and its operation goes on without that label.
 pub(super) async fn set_on_task(
     write: &mut Write,
     scope: &Scope,
@@ -124,13 +125,29 @@ pub(super) async fn set_on_task(
     .bind(labels)
     .fetch_one(write.conn())
     .await?;
-    if !complete {
+    if !complete && write.clock.is_none() {
         return Err(Error::unprocessable(
             "invalid_reference",
             "a label does not exist",
         ));
     }
     Ok(())
+}
+
+/// The live labels with these ids, or all of them, by name.
+pub(super) async fn rows(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Row<Label>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        select!(),
+        " AND ($2::uuid[] IS NULL OR r.id = ANY($2)) ORDER BY lower(r.name)"
+    ))
+    .bind(scope.workspace_id)
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
 }
 
 /// Every live label of the workspace, by name.
@@ -142,11 +159,33 @@ pub async fn list_labels(
     State(state): State<AppState>,
     Anyone(scope): Anyone,
 ) -> Result<Json<Vec<Row<Label>>>, Error> {
-    let labels = sqlx::query_scalar(concat!(select!(), " ORDER BY lower(r.name)"))
-        .bind(scope.workspace_id)
-        .fetch_all(&state.pool)
+    Ok(Json(rows(&state.pool, &scope, None).await?))
+}
+
+pub(super) async fn create(
+    write: &mut Write,
+    scope: &Scope,
+    id: Option<Uuid>,
+    new: NewLabel,
+) -> Result<Label, Error> {
+    let id = sqlx::query_scalar(
+        "INSERT INTO labels (id, workspace_id, name, color, prompt)
+         VALUES (coalesce($5, uuidv7()), $1, $2, $3, $4)
+         RETURNING id",
+    )
+    .bind(scope.workspace_id)
+    .bind(new.name)
+    .bind(new.color)
+    .bind(new.prompt)
+    .bind(id)
+    .fetch_one(write.conn())
+    .await?;
+    set_scope(write, scope, id, &new.scope_project_ids).await?;
+    let label = find(write.conn(), scope, id).await?;
+    write
+        .event("label", id, "created", None::<&Label>, Some(&label))
         .await?;
-    Ok(Json(labels))
+    Ok(label)
 }
 
 /// Without a scope, the label applies to every project.
@@ -161,21 +200,7 @@ pub async fn create_label(
     Json(new): Json<NewLabel>,
 ) -> Result<(StatusCode, Json<Label>), Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    let id = sqlx::query_scalar(
-        "INSERT INTO labels (workspace_id, name, color, prompt) VALUES ($1, $2, $3, $4)
-         RETURNING id",
-    )
-    .bind(scope.workspace_id)
-    .bind(new.name)
-    .bind(new.color)
-    .bind(new.prompt)
-    .fetch_one(write.conn())
-    .await?;
-    set_scope(&mut write, &scope, id, &new.scope_project_ids).await?;
-    let label = find(write.conn(), &scope, id).await?;
-    write
-        .event("label", id, "created", None::<&Label>, Some(&label))
-        .await?;
+    let label = create(&mut write, &scope, None, new).await?;
     write.commit().await?;
     Ok((StatusCode::CREATED, Json(label)))
 }
@@ -192,6 +217,49 @@ pub async fn get_label(
     Ok(Json(find(&state.pool, &scope, label_id).await?))
 }
 
+pub(super) async fn update(
+    write: &mut Write,
+    scope: &Scope,
+    id: Uuid,
+    patch: LabelPatch,
+) -> Result<Label, Error> {
+    let before = find(write.conn(), scope, id).await?;
+    let patch = write.claim("label", id, patch).await?;
+    let mut wanted = before.clone();
+    if let Some(projects) = &patch.scope_project_ids {
+        set_scope(write, scope, id, projects).await?;
+        wanted = find(write.conn(), scope, id).await?;
+    }
+    if let Some(name) = patch.name {
+        wanted.name = name;
+    }
+    if let Some(color) = patch.color {
+        wanted.color = color;
+    }
+    if let Some(prompt) = patch.prompt {
+        wanted.prompt = prompt;
+    }
+    if wanted == before {
+        return Ok(before);
+    }
+    sqlx::query(
+        "UPDATE labels SET name = $3, color = $4, prompt = $5, updated_at = statement_timestamp()
+         WHERE workspace_id = $1 AND id = $2",
+    )
+    .bind(scope.workspace_id)
+    .bind(id)
+    .bind(wanted.name)
+    .bind(wanted.color)
+    .bind(wanted.prompt)
+    .execute(write.conn())
+    .await?;
+    let after = find(write.conn(), scope, id).await?;
+    write
+        .event("label", id, "updated", Some(&before), Some(&after))
+        .await?;
+    Ok(after)
+}
+
 #[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}/labels/{label_id}",
     params(("workspace_id" = Uuid, Path), ("label_id" = Uuid, Path)),
     request_body = LabelPatch,
@@ -204,41 +272,22 @@ pub async fn update_label(
     Json(patch): Json<LabelPatch>,
 ) -> Result<Json<Label>, Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    let before = find(write.conn(), &scope, label_id).await?;
-    let mut wanted = before.clone();
-    if let Some(projects) = &patch.scope_project_ids {
-        set_scope(&mut write, &scope, label_id, projects).await?;
-        wanted = find(write.conn(), &scope, label_id).await?;
-    }
-    if let Some(name) = patch.name {
-        wanted.name = name;
-    }
-    if let Some(color) = patch.color {
-        wanted.color = color;
-    }
-    if let Some(prompt) = patch.prompt {
-        wanted.prompt = prompt;
-    }
-    if wanted == before {
-        return Ok(Json(before));
-    }
-    sqlx::query(
-        "UPDATE labels SET name = $3, color = $4, prompt = $5, updated_at = statement_timestamp()
-         WHERE workspace_id = $1 AND id = $2",
+    let label = update(&mut write, &scope, label_id, patch).await?;
+    write.commit().await?;
+    Ok(Json(label))
+}
+
+pub(super) async fn delete(write: &mut Write, scope: &Scope, id: Uuid) -> Result<(), Error> {
+    let label = sqlx::query_scalar(
+        "UPDATE labels SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+         WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+         RETURNING jsonb_build_array(id, deleted_at)",
     )
     .bind(scope.workspace_id)
-    .bind(label_id)
-    .bind(wanted.name)
-    .bind(wanted.color)
-    .bind(wanted.prompt)
-    .execute(write.conn())
+    .bind(id)
+    .fetch_one(write.conn())
     .await?;
-    let after = find(write.conn(), &scope, label_id).await?;
-    write
-        .event("label", label_id, "updated", Some(&before), Some(&after))
-        .await?;
-    write.commit().await?;
-    Ok(Json(after))
+    write.deleted("label", &[label]).await
 }
 
 /// Tasks keep the label in the database, but no answer shows it.
@@ -252,16 +301,7 @@ pub async fn delete_label(
     Path(LabelPath { label_id }): Path<LabelPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;
-    let label = sqlx::query_scalar(
-        "UPDATE labels SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
-         WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-         RETURNING jsonb_build_array(id, deleted_at)",
-    )
-    .bind(scope.workspace_id)
-    .bind(label_id)
-    .fetch_one(write.conn())
-    .await?;
-    write.deleted("label", &[label]).await?;
+    delete(&mut write, &scope, label_id).await?;
     write.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

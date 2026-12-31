@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use lettre::{AsyncSmtpTransport, Tokio1Executor, message::Mailbox};
+use tokio::sync::broadcast;
 
 pub mod auth;
 pub mod db;
@@ -21,6 +22,10 @@ pub struct AppState {
     pub pool: sqlx::PgPool,
     pub config: Arc<Config>,
     attempts: Arc<password::Attempts>,
+    /// Tells the sockets that a workspace changed. A receiver that is late misses nothing, because
+    /// it looks at the database.
+    // ponytail: only this process hears it. Use LISTEN and NOTIFY for a second one.
+    commits: broadcast::Sender<()>,
 }
 
 impl AppState {
@@ -29,6 +34,7 @@ impl AppState {
             pool,
             config: Arc::new(config),
             attempts: Arc::default(),
+            commits: broadcast::Sender::new(1),
         }
     }
 }
