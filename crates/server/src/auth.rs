@@ -114,6 +114,16 @@ pub enum Caller {
     Bot { actor_id: Uuid },
 }
 
+impl Caller {
+    /// The user id or the bot id.
+    fn ids(&self) -> (Option<Uuid>, Option<Uuid>) {
+        match self {
+            Self::User(user, _) => (Some(user.id), None),
+            Self::Bot { actor_id } => (None, Some(*actor_id)),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Bearer {
     id: Uuid,
@@ -230,12 +240,33 @@ struct WorkspacePath {
 }
 
 async fn scope(parts: &mut Parts, state: &AppState) -> Result<Scope, Error> {
-    let (user_id, bot_id) = match Caller::from_request_parts(parts, state).await? {
-        Caller::User(user, _) => (Some(user.id), None),
-        Caller::Bot { actor_id } => (None, Some(actor_id)),
-    };
+    let (user_id, bot_id) = Caller::from_request_parts(parts, state).await?.ids();
     let Path(WorkspacePath { workspace_id }) = Path::from_request_parts(parts, state).await?;
     find_scope(&state.pool, workspace_id, user_id, bot_id).await
+}
+
+/// Selects the `Scope` of the user `$1` or the bot `$2` in each live workspace. More conditions can
+/// follow.
+macro_rules! select_scopes {
+    () => {
+        "SELECT to_jsonb(r) FROM (
+            SELECT a.workspace_id, a.user_id, a.id AS actor_id, a.role
+            FROM actors a JOIN workspaces w ON w.id = a.workspace_id
+            WHERE (a.user_id = $1 OR a.id = $2)
+                AND a.deactivated_at IS NULL AND w.deleted_at IS NULL
+        ) r WHERE true"
+    };
+}
+
+/// Every live workspace of the caller. A bot has one.
+pub(crate) async fn scopes(db: impl PgExecutor<'_>, caller: &Caller) -> Result<Vec<Scope>, Error> {
+    let (user_id, bot_id) = caller.ids();
+    let scopes: Vec<Json<Scope>> = sqlx::query_scalar(select_scopes!())
+        .bind(user_id)
+        .bind(bot_id)
+        .fetch_all(db)
+        .await?;
+    Ok(scopes.into_iter().map(|Json(scope)| scope).collect())
 }
 
 /// Not found when the workspace is deleted or the caller is not in it.
@@ -245,19 +276,12 @@ pub(crate) async fn find_scope(
     user_id: Option<Uuid>,
     bot_id: Option<Uuid>,
 ) -> Result<Scope, Error> {
-    let Json(scope) = sqlx::query_scalar(
-        "SELECT to_jsonb(r) FROM (
-            SELECT a.workspace_id, a.user_id, a.id AS actor_id, a.role
-            FROM actors a JOIN workspaces w ON w.id = a.workspace_id
-            WHERE a.workspace_id = $1 AND (a.user_id = $2 OR a.id = $3)
-                AND a.deactivated_at IS NULL AND w.deleted_at IS NULL
-        ) r",
-    )
-    .bind(workspace_id)
-    .bind(user_id)
-    .bind(bot_id)
-    .fetch_one(db)
-    .await?;
+    let Json(scope) = sqlx::query_scalar(concat!(select_scopes!(), " AND r.workspace_id = $3"))
+        .bind(user_id)
+        .bind(bot_id)
+        .bind(workspace_id)
+        .fetch_one(db)
+        .await?;
     Ok(scope)
 }
 

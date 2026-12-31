@@ -5,6 +5,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{AppState, error::Error};
 
 mod accounts;
+mod attachments;
 mod bots;
 mod closing;
 mod comments;
@@ -15,6 +16,7 @@ mod members;
 mod oauth;
 mod pages;
 mod projects;
+mod search;
 mod sync;
 mod tasks;
 mod tokens;
@@ -84,6 +86,9 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(links::delete_link))
         .routes(routes!(comments::list_comments, comments::create_comment))
         .routes(routes!(comments::update_comment, comments::delete_comment))
+        .routes(routes!(attachments::create_attachment))
+        .routes(routes!(attachments::get_attachment))
+        .routes(routes!(search::search))
         .routes(routes!(sync::push))
         .routes(routes!(sync::pull))
         .split_for_parts();

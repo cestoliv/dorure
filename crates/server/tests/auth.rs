@@ -207,6 +207,7 @@ async fn roles_and_bots_on_every_route(pool: PgPool) {
         assert_eq!(error["code"], code, "{method} {path}");
     };
     let comments = format!("{workspace}/tasks/{NO_ID}/comments");
+    let attachments = format!("{workspace}/tasks/{NO_ID}/attachments");
     let comment = format!("{workspace}/comments/{NO_ID}");
     // The only GET routes that need more than a member.
     let private = [
@@ -217,7 +218,7 @@ async fn roles_and_bots_on_every_route(pool: PgPool) {
         check(&method, &path, None, 401, "unauthorized").await;
         check(&method, &path, Some(&stranger), 404, "not_found").await;
         let bot_may = (method == "GET" && !private.contains(&path))
-            || (method == "POST" && path == comments)
+            || (method == "POST" && [&comments, &attachments].contains(&&path))
             || (method == "PATCH" && path == comment);
         if bot_may {
             let (status, _) = app.send(&method, &path, Some(&bot), None).await;

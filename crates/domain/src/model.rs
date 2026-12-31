@@ -151,6 +151,7 @@ pub enum EntityKind {
     Task,
     Link,
     Comment,
+    Attachment,
 }
 
 impl EntityKind {
@@ -164,6 +165,7 @@ impl EntityKind {
             Self::Task => "task",
             Self::Link => "link",
             Self::Comment => "comment",
+            Self::Attachment => "attachment",
         }
     }
 }
@@ -273,6 +275,47 @@ pub struct Comment {
     pub body_md: String,
     pub created_at: Timestamp,
     pub edited_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct SearchHit {
+    pub task: TaskView,
+    /// The comment of the task that matches, or `None` when the task itself does.
+    pub comment: Option<Comment>,
+}
+
+/// A file of a task. Markdown names it as `dorure://attachment/<id>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Attachment {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub task_id: Uuid,
+    /// The first comment that named the file.
+    pub comment_id: Option<Uuid>,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub uploaded_by: Uuid,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct AttachmentUpload {
+    pub attachment: Attachment,
+    /// PUT the bytes here within 15 minutes, with the MIME type as `Content-Type` and exactly
+    /// `size_bytes` bytes. Name the file in a text only after that works.
+    pub upload_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct AttachmentDownload {
+    pub attachment: Attachment,
+    /// It works for 15 minutes. It answers 404 when the upload never finished.
+    pub download_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -749,6 +792,16 @@ pub struct CommentPatch {
     pub body_md: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NewAttachment {
+    pub file_name: String,
+    pub mime_type: String,
+    /// At most 100 MiB.
+    pub size_bytes: i64,
+}
+
 fn lowest_priority() -> i16 {
     4
 }
@@ -835,6 +888,7 @@ mod tests {
             EntityKind::Task => "task",
             EntityKind::Link => "link",
             EntityKind::Comment => "comment",
+            EntityKind::Attachment => "attachment",
         }
     }
 
