@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::tasks::{self, TaskPath};
 use crate::{
     AppState,
-    auth::Scope,
+    auth::{Anyone, Person, Scope},
     db::Write,
     error::Error,
     extract::{Json, Path},
@@ -47,7 +47,7 @@ async fn find(write: &mut Write, scope: &Scope, id: Uuid) -> Result<Comment, Err
 )]
 pub async fn list_comments(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Path(TaskPath { task_id }): Path<TaskPath>,
 ) -> Result<Json<Vec<Row<Comment>>>, Error> {
     let mut db = state.pool.acquire().await?;
@@ -72,7 +72,7 @@ pub async fn list_comments(
 )]
 pub async fn create_comment(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Path(TaskPath { task_id }): Path<TaskPath>,
     Json(new): Json<NewComment>,
 ) -> Result<(StatusCode, Json<Comment>), Error> {
@@ -112,7 +112,7 @@ pub async fn create_comment(
 )]
 pub async fn update_comment(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Path(CommentPath { comment_id }): Path<CommentPath>,
     Json(patch): Json<CommentPatch>,
 ) -> Result<Json<Comment>, Error> {
@@ -159,7 +159,7 @@ pub async fn update_comment(
 )]
 pub async fn delete_comment(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(CommentPath { comment_id }): Path<CommentPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;

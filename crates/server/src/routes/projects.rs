@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::Scope,
+    auth::{Anyone, Person, Scope},
     db::{Deleted, Write, position},
     error::Error,
     extract::{Json, Path},
@@ -107,7 +107,7 @@ async fn place(
 )]
 pub async fn list_projects(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
 ) -> Result<Json<Vec<Row<Project>>>, Error> {
     let projects = sqlx::query_scalar(concat!(
         "SELECT to_jsonb(r) FROM (SELECT ",
@@ -129,7 +129,7 @@ pub async fn list_projects(
 )]
 pub async fn create_project(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Json(new): Json<NewProject>,
 ) -> Result<(StatusCode, Json<Project>), Error> {
     let mut write = Write::begin(&state, &scope).await?;
@@ -171,7 +171,7 @@ pub async fn create_project(
 )]
 pub async fn get_project(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Path(ProjectPath { project_id }): Path<ProjectPath>,
 ) -> Result<Json<Project>, Error> {
     Ok(Json(find(&state.pool, &scope, project_id).await?))
@@ -185,7 +185,7 @@ pub async fn get_project(
 )]
 pub async fn update_project(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(ProjectPath { project_id }): Path<ProjectPath>,
     Json(patch): Json<ProjectPatch>,
 ) -> Result<Json<Project>, Error> {
@@ -264,7 +264,7 @@ pub async fn update_project(
 )]
 pub async fn delete_project(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(ProjectPath { project_id }): Path<ProjectPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;

@@ -1,5 +1,7 @@
 //! The one error shape of the API.
 
+use std::fmt;
+
 use axum::{
     Json,
     extract::rejection::{JsonRejection, PathRejection, QueryRejection},
@@ -37,12 +39,51 @@ impl Error {
         Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
     }
 
+    pub fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "sign in to continue",
+        )
+    }
+
+    pub fn forbidden() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "you are not allowed to do this",
+        )
+    }
+
+    /// For a link that is unknown, used or expired, without saying which.
+    pub fn invalid_link() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "invalid_link",
+            "this link does not work, or no longer does",
+        )
+    }
+
+    pub fn too_many_attempts() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "too many attempts, try again later",
+        )
+    }
+
     fn rejected(status: StatusCode, message: String) -> Self {
         let code = match status {
             StatusCode::UNPROCESSABLE_ENTITY => "invalid",
             _ => "bad_request",
         };
         Self::new(status, code, message)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.message)
     }
 }
 

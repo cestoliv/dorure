@@ -3,8 +3,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::App;
-use dorure_server::{AppState, app};
+use common::{App, lock_wait};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -26,43 +25,6 @@ fn path(workspace: &str, project: &Value) -> String {
         "{workspace}/projects/{}",
         project["id"].as_str().expect("an id")
     )
-}
-
-#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
-async fn auth_stub(pool: PgPool) {
-    let on = App::new(pool.clone());
-    let off = App {
-        router: app(AppState {
-            pool: pool.clone(),
-            dev_auth: false,
-        }),
-        pool,
-    };
-    for (app, email) in [
-        (&off, Some(OLIVE)),
-        (&on, None),
-        (&on, Some("  ")),
-        (&on, Some("olive")),
-    ] {
-        let (status, body) = app.call("GET", "/v1/workspaces", email, None).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{email:?}");
-        assert_eq!(body["code"], "unauthorized");
-    }
-    let users = "SELECT count(*) FROM users";
-    let count: i64 = sqlx::query_scalar(users).fetch_one(&on.pool).await.unwrap();
-    assert_eq!(count, 0);
-
-    // The first requests of a new user race to create it.
-    let mut calls = JoinSet::new();
-    for email in [OLIVE, " olive@example.com ", "OLIVE@example.com", OLIVE] {
-        let app = on.clone();
-        calls.spawn(async move { app.call("GET", "/v1/workspaces", email, None).await });
-    }
-    for (status, body) in calls.join_all().await {
-        assert_eq!((status, body), (StatusCode::OK, json!([])));
-    }
-    let count: i64 = sqlx::query_scalar(users).fetch_one(&on.pool).await.unwrap();
-    assert_eq!(count, 1);
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]
@@ -488,19 +450,6 @@ async fn concurrent_writes_keep_seq_gapless(pool: PgPool) {
             (StatusCode::UNPROCESSABLE_ENTITY, json!("cycle")),
         ];
         assert_eq!(results, expected);
-    }
-}
-
-/// Returns once a request waits for a lock.
-async fn lock_wait(app: &App) {
-    let waiting = "SELECT EXISTS (SELECT FROM pg_stat_activity
-        WHERE datname = current_database() AND wait_event_type = 'Lock')";
-    while !sqlx::query_scalar::<_, bool>(waiting)
-        .fetch_one(&app.pool)
-        .await
-        .expect("an answer")
-    {
-        tokio::task::yield_now().await;
     }
 }
 

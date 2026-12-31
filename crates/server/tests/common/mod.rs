@@ -1,30 +1,101 @@
 //! Calls the API in process, without a socket.
 
+pub mod smtp;
+
+use std::time::Duration;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Request, StatusCode, header::CONTENT_TYPE},
+    http::{
+        Request, StatusCode,
+        header::{AUTHORIZATION, CONTENT_TYPE},
+    },
 };
-use dorure_server::{AppState, app};
+use dorure_domain::TokenKind;
+use dorure_server::{
+    AppState, Config, app,
+    auth::{Holder, digest, issue},
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct App {
     pub pool: PgPool,
     pub router: Router,
+    pub mails: smtp::Mails,
 }
 
+// Not every test file uses every helper.
+#[allow(dead_code)]
 impl App {
     pub fn new(pool: PgPool) -> Self {
-        let router = app(AppState {
-            pool: pool.clone(),
-            dev_auth: true,
-        });
-        Self { pool, router }
+        let (smtp_url, mails) = smtp::start();
+        Self {
+            router: Self::router(&pool, &smtp_url),
+            pool,
+            mails,
+        }
     }
 
+    pub fn router(pool: &PgPool, smtp_url: &str) -> Router {
+        let config = Config::new(
+            "https://dorure.test/",
+            smtp_url,
+            "Dorure <dorure@dorure.test>",
+        )
+        .expect("a config");
+        app(AppState::new(pool.clone(), config))
+    }
+
+    /// Waits for the next message to the address and removes it.
+    pub async fn mail(&self, to: &str) -> String {
+        for _ in 0..500 {
+            {
+                let mut mails = self.mails.lock().expect("no panic");
+                if let Some(i) = mails.iter().position(|(address, _)| address == to) {
+                    return mails.remove(i).1;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no mail to {to}")
+    }
+
+    /// The secret in the link of the next message to the address.
+    pub async fn link(&self, to: &str) -> String {
+        secret_of(&self.mail(to).await)
+    }
+
+    /// Makes sure that the user and a session of theirs exist, and returns the secret of the
+    /// session. It is the same one for each call with the same email.
+    pub async fn session(&self, email: &str) -> String {
+        let secret = format!("dst_{email}");
+        sqlx::query(
+            "INSERT INTO users (email, display_name) VALUES ($1, $1) ON CONFLICT DO NOTHING",
+        )
+        .bind(email)
+        .execute(&self.pool)
+        .await
+        .expect("a user");
+        sqlx::query(
+            "INSERT INTO tokens (kind, secret_hash, last_four, name, user_id, created_by)
+             SELECT 'session', $2, right($1, 4), 'Test', id, id FROM users
+             WHERE lower(email) = lower($1)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(email)
+        .bind(digest(&secret))
+        .execute(&self.pool)
+        .await
+        .expect("a session");
+        secret
+    }
+
+    /// Calls the API with a session of the user.
     pub async fn call(
         &self,
         method: &str,
@@ -32,9 +103,23 @@ impl App {
         user_email: impl Into<Option<&str>>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        let secret = match user_email.into() {
+            Some(email) => Some(self.session(email).await),
+            None => None,
+        };
+        self.send(method, path, secret.as_deref(), body).await
+    }
+
+    pub async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        secret: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut request = Request::builder().method(method).uri(path);
-        if let Some(email) = user_email.into() {
-            request = request.header("X-Dorure-User", email);
+        if let Some(secret) = secret {
+            request = request.header(AUTHORIZATION, format!("Bearer {secret}"));
         }
         let body = match body {
             Some(body) => {
@@ -43,7 +128,11 @@ impl App {
             }
             None => Body::empty(),
         };
-        let request = request.body(body).expect("a valid request");
+        self.request(request.body(body).expect("a valid request"))
+            .await
+    }
+
+    pub async fn request(&self, request: Request<Body>) -> (StatusCode, Value) {
         let response = self
             .router
             .clone()
@@ -80,6 +169,53 @@ impl App {
         )
     }
 
+    /// Adds a user to a workspace path and returns the actor id.
+    pub async fn member(&self, workspace: &str, email: &str, role: &str) -> Value {
+        self.session(email).await;
+        sqlx::query_scalar(
+            "INSERT INTO actors (workspace_id, kind, user_id, role)
+             SELECT $1::uuid, 'user', id, $3 FROM users WHERE lower(email) = lower($2)
+             RETURNING to_jsonb(id)",
+        )
+        .bind(workspace.rsplit('/').next())
+        .bind(email)
+        .bind(role)
+        .fetch_one(&self.pool)
+        .await
+        .expect("a member")
+    }
+
+    /// Adds a bot to a workspace path and returns its actor id and the secret of a token.
+    pub async fn bot(&self, workspace: &str) -> (Value, String) {
+        let (workspace_id, bot_id, created_by): (Uuid, Uuid, Uuid) = sqlx::query_as(
+            "WITH actor AS (
+                INSERT INTO actors (workspace_id, kind) VALUES ($1::uuid, 'bot')
+                RETURNING workspace_id, id
+            ), bot AS (
+                INSERT INTO bots (workspace_id, actor_id, name)
+                SELECT workspace_id, id, 'Robot' FROM actor
+                RETURNING workspace_id, actor_id
+            )
+            SELECT bot.workspace_id, bot.actor_id, owner.user_id
+            FROM bot JOIN actors owner ON owner.workspace_id = bot.workspace_id
+            WHERE owner.role = 'owner'",
+        )
+        .bind(workspace.rsplit('/').next())
+        .fetch_one(&self.pool)
+        .await
+        .expect("a bot");
+        let holder = Holder::Bot {
+            workspace_id,
+            bot_id,
+            created_by,
+        };
+        let mut db = self.pool.acquire().await.expect("a connection");
+        let token = issue(&mut db, TokenKind::Bot, holder, "Test")
+            .await
+            .expect("a token");
+        (json!(bot_id), token.secret)
+    }
+
     /// The events of a workspace path, in order: seq, kind, entity id and payload.
     pub async fn events(&self, workspace: &str) -> Vec<(i64, String, Value, Value)> {
         sqlx::query_as(
@@ -90,5 +226,26 @@ impl App {
         .fetch_all(&self.pool)
         .await
         .expect("events")
+    }
+}
+
+/// The secret in the first link of a text.
+#[allow(dead_code)]
+pub fn secret_of(text: &str) -> String {
+    let (_, rest) = text.split_once('#').expect("a link");
+    rest.split_whitespace().next().expect("a secret").to_owned()
+}
+
+/// Returns once a request waits for a lock.
+#[allow(dead_code)]
+pub async fn lock_wait(app: &App) {
+    let waiting = "SELECT EXISTS (SELECT FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock')";
+    while !sqlx::query_scalar::<_, bool>(waiting)
+        .fetch_one(&app.pool)
+        .await
+        .expect("an answer")
+    {
+        tokio::task::yield_now().await;
     }
 }

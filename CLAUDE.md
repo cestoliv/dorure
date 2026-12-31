@@ -56,11 +56,26 @@ docker run -d --name dorure-pg -p 127.0.0.1:5432:5432 \
 export DATABASE_URL=postgres://postgres@127.0.0.1:5432/dorure
 ```
 
-To run the server, run `DORURE_DEV_AUTH=1 cargo run -p dorure-server` with the
-same `DATABASE_URL`. It migrates the database and listens on `DORURE_LISTEN`, by
-default `127.0.0.1:3000`. The OpenAPI document is at `/v1/openapi.json`.
-`DORURE_DEV_AUTH=1` trusts the `X-Dorure-User: <email>` header, so use it only in
-development.
+The server needs four variables, and does not start without them. Locally, a
+container catches its mails and shows them at `http://127.0.0.1:8025`:
+
+```sh
+docker run -d -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit
+export DATABASE_URL=postgres://postgres@127.0.0.1:5432/dorure
+export DORURE_PUBLIC_URL=http://127.0.0.1:3000
+export DORURE_SMTP_URL=smtp://127.0.0.1:1025
+export DORURE_MAIL_FROM='Dorure <dorure@example.com>'
+cargo run -p dorure-server
+```
+
+It migrates the database and listens on `DORURE_LISTEN`, by default
+`127.0.0.1:3000`. The OpenAPI document is at `/v1/openapi.json`. A remote mail
+server needs `smtps://` or `?tls=required` in `DORURE_SMTP_URL`, because plain
+`smtp://` sends the password unencrypted.
+
+For the first account, run `cargo run -p dorure-server -- invite <email>` with the
+same variables. It prints a sign-up link that makes a server admin. For an address
+that has an account, it makes that account a server admin.
 
 ## Product decisions
 
@@ -113,6 +128,10 @@ development.
 - The payload is versioned and carries the full context.
 - A bot can comment, set In progress or Error, create subtasks and follow-ups,
   close with a reason, and ask a question ("waiting for you").
+- For now, a bot token can only read the workspace, comment and edit its own
+  comments.
+- Admins and owners manage bots and their tokens. Removing an admin does not revoke
+  the bot tokens they made. The token list names who made each one.
 - A bot cannot delete or change settings. An agent can still use the
   machine-wide CLI with the admin token to help configure things.
 
@@ -137,7 +156,22 @@ development.
 
 - People sign in with email and password (argon2id). Email verification and
   reset by email exist. Sign-up is by invitation only.
-- The CLI uses the OAuth device flow. Bots use hashed tokens.
+- An owner invites to a shared workspace. A server admin invites to the server. An
+  invitation is for one address, works once and lasts 7 days. An address gets one
+  invitation mail a minute.
+- The CLI uses the OAuth device flow.
+- All tokens are opaque and the server stores only their hash. The kinds are session
+  (`dst_`), CLI (`dct_`), personal (`dpt_`) and bot (`dbt_`). Sessions and CLI tokens
+  end after 90 days without use. The others last until someone revokes them.
+- A personal token has all the rights of its user, except that only a session can
+  create personal tokens and approve devices.
+- A password reset revokes every token of the user and the invitations they made. Bot
+  tokens stay.
+- A route in a workspace names its level through its extractor in `auth.rs`:
+  `Anyone` (members and bots), `Person` (members), `Admin` (admins and owners) or
+  `Owner`. Only owners invite, change members and delete the workspace.
+- A workspace keeps at least one owner. A removed member stays in the member list, and
+  their tasks stay theirs, but they get no new ones.
 
 ### Infrastructure
 

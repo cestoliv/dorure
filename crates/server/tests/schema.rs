@@ -51,6 +51,19 @@ INSERT INTO comments (id, workspace_id, task_id, author_id, body_md, edited_at) 
 INSERT INTO events (workspace_id, seq, actor_id, entity_type, entity_id, kind, payload) VALUES
     (id('a'), 1, id('a-user'), 'task', id('a-task'), 'task.created', '{}'),
     (id('a'), 2, NULL, 'task', id('a-task'), 'task.updated', '{}');
+UPDATE users SET password_hash = 'x', email_verified_at = now(), is_admin = true WHERE id = id('user');
+INSERT INTO bots (actor_id, workspace_id, name) VALUES
+    (id('a-bot'), id('a'), 'Robot'),
+    (id('b-bot'), id('b'), 'Robot');
+INSERT INTO tokens (id, kind, secret_hash, last_four, name, user_id, workspace_id, bot_id, created_by, last_used_at) VALUES
+    (id('user-token'), 'session', 'user', 'aaaa', 'Phone', id('user'), NULL, NULL, id('user'), now()),
+    (id('bot-token'), 'bot', 'bot', 'bbbb', 'Server', NULL, id('a'), id('a-bot'), id('user'), NULL);
+INSERT INTO invitations (id, email, workspace_id, role, is_admin, mailed, secret_hash, created_by, expires_at) VALUES
+    (id('a-invitation'), 'fern@example.com', id('a'), 'member', false, true, 'a', id('user'), now()),
+    (id('invitation'), 'fern@example.com', NULL, NULL, true, false, 'server', NULL, now());
+INSERT INTO email_links (secret_hash, kind, user_id, expires_at) VALUES ('a', 'verify', id('user'), now());
+INSERT INTO device_grants (device_hash, user_code, user_id, last_polled_at, expires_at) VALUES
+    ('a', 'WDJBMJHT', id('user'), now(), now());
 ";
 
 async fn accept(pool: &PgPool, sql: &'static str) {
@@ -99,7 +112,15 @@ async fn cross_workspace_references_are_refused(pool: PgPool) {
         ("UPDATE comments SET task_id = id('b-task')", "comments_task_fkey"),
         ("UPDATE comments SET author_id = id('b-user')", "comments_author_fkey"),
         ("UPDATE events SET actor_id = id('b-user')", "events_actor_fkey"),
+        ("UPDATE bots SET workspace_id = id('a') WHERE actor_id = id('b-bot')", "bots_actor_fkey"),
+        ("UPDATE tokens SET bot_id = id('b-bot') WHERE id = id('bot-token')", "tokens_bot_fkey"),
         // A workspace or a user that does not exist.
+        ("UPDATE tokens SET user_id = id('nothing') WHERE id = id('user-token')", "tokens_user_fkey"),
+        ("UPDATE tokens SET created_by = id('nothing')", "tokens_created_by_fkey"),
+        ("UPDATE invitations SET workspace_id = id('nothing') WHERE id = id('a-invitation')", "invitations_workspace_fkey"),
+        ("UPDATE invitations SET created_by = id('nothing')", "invitations_created_by_fkey"),
+        ("UPDATE email_links SET user_id = id('nothing')", "email_links_user_fkey"),
+        ("UPDATE device_grants SET user_id = id('nothing')", "device_grants_user_fkey"),
         ("INSERT INTO projects (workspace_id, name, position) VALUES (id('nothing'), 'x', 'V')", "projects_workspace_fkey"),
         ("INSERT INTO labels (workspace_id, name) VALUES (id('nothing'), 'x')", "labels_workspace_fkey"),
         ("INSERT INTO actors (workspace_id, kind) VALUES (id('nothing'), 'bot')", "actors_workspace_fkey"),
@@ -286,6 +307,7 @@ async fn malformed_values_are_refused(pool: PgPool) {
         ("UPDATE users SET email = repeat('x', 255) WHERE id = id('user')", "users_email_length"),
         ("UPDATE users SET display_name = ''", "users_display_name_not_blank"),
         ("UPDATE workspaces SET name = E' \\t\\n'", "workspaces_name_not_blank"),
+        ("UPDATE workspaces SET name = repeat('x', 256)", "workspaces_name_length"),
         ("UPDATE workspaces SET kind = 'x'", "workspaces_kind_known"),
         ("UPDATE actors SET kind = 'x', user_id = NULL WHERE id = id('b-bot')", "actors_kind_known"),
         ("UPDATE actors SET role = 'x'", "actors_role_known"),
@@ -310,6 +332,43 @@ async fn malformed_values_are_refused(pool: PgPool) {
         ("UPDATE task_links SET target_task_id = source_task_id", "task_links_not_to_itself"),
         ("UPDATE task_links SET kind = 'x'", "task_links_kind_known"),
         ("UPDATE comments SET body_md = E'\\n'", "comments_body_not_blank"),
+        ("UPDATE users SET display_name = repeat('x', 256)", "users_display_name_length"),
+        ("UPDATE bots SET name = ' '", "bots_name_not_blank"),
+        ("UPDATE bots SET name = repeat('x', 256)", "bots_name_length"),
+        ("UPDATE tokens SET kind = 'x' WHERE id = id('user-token')", "tokens_kind_known"),
+        ("UPDATE tokens SET name = ' '", "tokens_name_not_blank"),
+        ("UPDATE tokens SET name = repeat('x', 256)", "tokens_name_length"),
+        ("UPDATE invitations SET email = ' ' WHERE id = id('invitation')", "invitations_email_not_blank"),
+        ("UPDATE invitations SET email = repeat('x', 255) WHERE id = id('invitation')", "invitations_email_length"),
+        ("UPDATE invitations SET role = 'x' WHERE id = id('a-invitation')", "invitations_role_known"),
+        ("UPDATE email_links SET kind = 'x'", "email_links_kind_known"),
+    ]).await;
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn accounts_are_consistent(pool: PgPool) {
+    accept(&pool, SEED).await;
+    refuse(&pool, &[
+        ("UPDATE actors SET role = 'admin' WHERE id = id('a-bot')", "actors_bot_is_member"),
+        ("INSERT INTO bots (actor_id, workspace_id, name) VALUES (id('a-user'), id('a'), 'x')", "bots_actor_fkey"),
+        // Each kind of token has its own holder, and only that one.
+        ("UPDATE tokens SET kind = 'bot' WHERE id = id('user-token')", "tokens_holder_matches_kind"),
+        ("UPDATE tokens SET kind = 'personal' WHERE id = id('bot-token')", "tokens_holder_matches_kind"),
+        ("UPDATE tokens SET user_id = NULL WHERE id = id('user-token')", "tokens_holder_matches_kind"),
+        ("UPDATE tokens SET user_id = id('user') WHERE id = id('bot-token')", "tokens_holder_matches_kind"),
+        ("UPDATE tokens SET bot_id = NULL WHERE id = id('bot-token')", "tokens_holder_matches_kind"),
+        ("UPDATE tokens SET workspace_id = NULL WHERE id = id('bot-token')", "tokens_holder_matches_kind"),
+        ("UPDATE tokens SET workspace_id = id('a') WHERE id = id('user-token')", "tokens_holder_matches_kind"),
+        ("UPDATE invitations SET role = NULL WHERE id = id('a-invitation')", "invitations_role_with_workspace"),
+        ("UPDATE invitations SET role = 'member' WHERE id = id('invitation')", "invitations_role_with_workspace"),
+        ("UPDATE invitations SET is_admin = true WHERE id = id('a-invitation')", "invitations_admin_without_workspace"),
+        ("UPDATE tokens SET secret_hash = 'user'", "tokens_secret_hash_key"),
+        ("UPDATE invitations SET secret_hash = 'a'", "invitations_secret_hash_key"),
+        ("INSERT INTO invitations (email, workspace_id, role, mailed, secret_hash, expires_at)
+          VALUES ('FERN@example.com', id('a'), 'admin', true, 'x', now())", "invitations_email_key"),
+        ("INSERT INTO invitations (email, mailed, secret_hash, expires_at)
+          VALUES ('FERN@example.com', true, 'x', now())", "invitations_email_key"),
+        ("INSERT INTO device_grants (device_hash, user_code, expires_at) VALUES ('x', 'WDJBMJHT', now())", "device_grants_user_code_key"),
     ]).await;
 }
 
@@ -378,10 +437,12 @@ async fn ids_are_uuid_v7(pool: PgPool) {
         "actors",
         "comments",
         "events",
+        "invitations",
         "labels",
         "projects",
         "task_links",
         "tasks",
+        "tokens",
         "users",
         "workspaces",
     ]

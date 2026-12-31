@@ -1277,8 +1277,42 @@ async fn openapi_lists_every_route(pool: PgPool) {
     }
     let workspace = "/v1/workspaces/{workspace_id}";
     let expected = [
+        ("/v1/auth/sign-up".to_owned(), vec!["post"]),
+        ("/v1/auth/sign-in".to_owned(), vec!["post"]),
+        ("/v1/auth/sign-out".to_owned(), vec!["post"]),
+        ("/v1/auth/verify-email".to_owned(), vec!["post"]),
+        ("/v1/auth/forgot-password".to_owned(), vec!["post"]),
+        ("/v1/auth/reset-password".to_owned(), vec!["post"]),
+        ("/v1/auth/accept-invitation".to_owned(), vec!["post"]),
+        ("/v1/oauth/device_authorization".to_owned(), vec!["post"]),
+        ("/v1/oauth/token".to_owned(), vec!["post"]),
+        ("/v1/oauth/device/approve".to_owned(), vec!["post"]),
+        ("/v1/invitations".to_owned(), vec!["post"]),
+        ("/v1/me".to_owned(), vec!["get"]),
+        ("/v1/tokens".to_owned(), vec!["get", "post"]),
+        ("/v1/tokens/{token_id}".to_owned(), vec!["delete"]),
         ("/v1/workspaces".to_owned(), vec!["get", "post"]),
         (workspace.to_owned(), vec!["get", "patch", "delete"]),
+        (format!("{workspace}/members"), vec!["get"]),
+        (
+            format!("{workspace}/members/{{member_id}}"),
+            vec!["patch", "delete"],
+        ),
+        (format!("{workspace}/invitations"), vec!["get", "post"]),
+        (
+            format!("{workspace}/invitations/{{invitation_id}}"),
+            vec!["delete"],
+        ),
+        (format!("{workspace}/bots"), vec!["get", "post"]),
+        (format!("{workspace}/bots/{{bot_id}}"), vec!["patch"]),
+        (
+            format!("{workspace}/bots/{{bot_id}}/tokens"),
+            vec!["get", "post"],
+        ),
+        (
+            format!("{workspace}/bots/{{bot_id}}/tokens/{{token_id}}"),
+            vec!["delete"],
+        ),
         (format!("{workspace}/projects"), vec!["get", "post"]),
         (
             format!("{workspace}/projects/{{project_id}}"),

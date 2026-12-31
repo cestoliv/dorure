@@ -97,12 +97,13 @@ impl WorkspaceKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub enum Role {
     Owner,
     Admin,
+    #[default]
     Member,
 }
 
@@ -112,6 +113,27 @@ impl Role {
             Self::Owner => "owner",
             Self::Admin => "admin",
             Self::Member => "member",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub enum TokenKind {
+    Session,
+    Cli,
+    Personal,
+    Bot,
+}
+
+impl TokenKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Cli => "cli",
+            Self::Personal => "personal",
+            Self::Bot => "bot",
         }
     }
 }
@@ -221,6 +243,202 @@ pub struct Comment {
     pub body_md: String,
     pub created_at: Timestamp,
     pub edited_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct User {
+    pub id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    /// A server admin, who can invite to the server.
+    pub is_admin: bool,
+    pub email_verified: bool,
+}
+
+/// A person in a workspace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Member {
+    /// The actor id, which tasks and comments refer to.
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    pub role: Role,
+    pub created_at: Timestamp,
+    /// Set for a removed member.
+    pub deactivated_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct MemberPatch {
+    pub role: Role,
+}
+
+/// A pending invitation to a workspace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Invitation {
+    pub id: Uuid,
+    pub email: String,
+    pub role: Role,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NewInvitation {
+    pub email: String,
+    #[serde(default)]
+    pub role: Role,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Bot {
+    /// The actor id, which tasks and comments refer to.
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NewBot {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct BotPatch {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub name: Option<String>,
+}
+
+// The types with a password or a secret have no `Debug`, so that no log can show it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct SignUp {
+    /// From the link of the invitation.
+    pub token: String,
+    pub display_name: String,
+    pub password: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct SignIn {
+    pub email: String,
+    pub password: String,
+    /// The name of the session in the list of tokens.
+    pub device_name: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct SignedIn {
+    pub secret: String,
+    pub user: User,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct LinkToken {
+    /// From the link in the mail.
+    pub token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ForgotPassword {
+    pub email: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ResetPassword {
+    /// From the link in the mail.
+    pub token: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NewServerInvitation {
+    pub email: String,
+}
+
+/// Whoever the token of the request belongs to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub enum Me {
+    User(User),
+    Bot {
+        id: Uuid,
+        name: String,
+        workspace_id: Uuid,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Token {
+    pub id: Uuid,
+    pub kind: TokenKind,
+    pub name: String,
+    /// The end of the secret, to tell tokens apart.
+    pub last_four: String,
+    pub created_by: Uuid,
+    pub created_at: Timestamp,
+    pub last_used_at: Option<Timestamp>,
+}
+
+/// The only answer that has the secret. It has no `Debug`, so that no log can show it.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CreatedToken {
+    #[serde(flatten)]
+    pub token: Token,
+    pub secret: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NewToken {
+    pub name: String,
+}
+
+/// The answer of a person to a device that asks for a token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct DeviceAnswer {
+    /// Case, spaces and hyphens do not matter.
+    pub user_code: String,
+    /// False denies the device.
+    pub approve: bool,
 }
 
 /// Always creates a shared workspace. Sign-up creates the personal one.
@@ -575,6 +793,10 @@ mod tests {
             Role::Owner => "owner",
             Role::Admin => "admin",
             Role::Member => "member",
+            TokenKind::Session => "session",
+            TokenKind::Cli => "cli",
+            TokenKind::Personal => "personal",
+            TokenKind::Bot => "bot",
         }
     }
 
@@ -643,6 +865,7 @@ mod tests {
             assert!(refuses::<LabelPatch>(json!({ field: null })), "{field}");
         }
         assert!(refuses::<WorkspacePatch>(json!({ "name": null })));
+        assert!(refuses::<BotPatch>(json!({ "name": null })));
         assert!(refuses::<CommentPatch>(json!({ "body_md": null })));
 
         // Absent stays fine for all of them.
@@ -651,6 +874,7 @@ mod tests {
             serde_json::to_value(serde_json::from_str::<ProjectPatch>("{}").unwrap()),
             serde_json::to_value(serde_json::from_str::<LabelPatch>("{}").unwrap()),
             serde_json::to_value(serde_json::from_str::<WorkspacePatch>("{}").unwrap()),
+            serde_json::to_value(serde_json::from_str::<BotPatch>("{}").unwrap()),
         ] {
             assert_eq!(patch.unwrap(), json!({}));
         }

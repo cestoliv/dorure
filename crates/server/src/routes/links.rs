@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::tasks::{self, TaskPath};
 use crate::{
     AppState,
-    auth::Scope,
+    auth::{Anyone, Person, Scope},
     db::Write,
     error::Error,
     extract::{Json, Path},
@@ -120,7 +120,7 @@ async fn check_cycle(
 )]
 pub async fn list_links(
     State(state): State<AppState>,
-    scope: Scope,
+    Anyone(scope): Anyone,
     Path(TaskPath { task_id }): Path<TaskPath>,
 ) -> Result<Json<Vec<Row<TaskLink>>>, Error> {
     let mut db = state.pool.acquire().await?;
@@ -148,7 +148,7 @@ pub async fn list_links(
 )]
 pub async fn create_link(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(TaskPath { task_id }): Path<TaskPath>,
     Json(new): Json<NewLink>,
 ) -> Result<(StatusCode, Json<TaskLink>), Error> {
@@ -173,7 +173,7 @@ pub async fn create_link(
 )]
 pub async fn delete_link(
     State(state): State<AppState>,
-    scope: Scope,
+    Person(scope): Person,
     Path(LinkPath { link_id }): Path<LinkPath>,
 ) -> Result<StatusCode, Error> {
     let mut write = Write::begin(&state, &scope).await?;
