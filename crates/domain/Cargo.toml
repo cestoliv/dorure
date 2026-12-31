@@ -1,0 +1,11 @@
+[package]
+name = "dorure-domain"
+description = "Shared types and pure rules. No I/O and no async code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
