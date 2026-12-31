@@ -1,3 +1,17 @@
 /target/
 .DS_Store
 .env
+# apps/apple: made by build-core.sh, xcodegen and SwiftPM.
+/apps/apple/Dorure.xcodeproj/
+/apps/apple/DorureKit/.build/
+/apps/apple/DorureKit/.swiftpm/
+/apps/apple/DorureKit/DorureCoreFFI.xcframework/
+/apps/apple/DorureKit/Sources/DorureCore/
+# apps/android: made by Gradle and Android Studio.
+/apps/android/**/build/
+/apps/android/.gradle/
+/apps/android/.idea/
+/apps/android/.kotlin/
+/apps/android/local.properties
+# Argent and its tests.
+/node_modules/

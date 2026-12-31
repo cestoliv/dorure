@@ -1,0 +1,16 @@
+[package]
+name = "dorure-design"
+description = "Writes the design files of the apps from the design folder."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kurbo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

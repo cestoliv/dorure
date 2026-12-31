@@ -25,6 +25,7 @@ pub use query::{Rejected, TaskQuery};
 use store::{Store, Write};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Error), uniffi(name = "CoreError"))]
 pub enum Error {
     #[error("it does not exist")]
     NotFound,
@@ -47,7 +48,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn refused(code: &str, message: &str) -> Self {
+    pub(crate) fn refused(code: &str, message: &str) -> Self {
         Self::Refused {
             code: code.to_owned(),
             message: message.to_owned(),
@@ -79,6 +80,7 @@ impl From<serde_json::Error> for Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Item {
     pub kind: EntityKind,
     pub id: Uuid,
@@ -86,6 +88,7 @@ pub struct Item {
 
 /// What one transaction changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Change {
     /// The rows that show something else, are new or are gone, and those with a change that went
     /// into the queue or that the server settled. A label or a project here can change the
@@ -95,9 +98,11 @@ pub struct Change {
     pub rejected: bool,
 }
 
+#[cfg_attr(feature = "uniffi", uniffi::export(foreign))]
 pub trait Listener: Send + Sync {
     /// Runs after each transaction that changed something, on the thread that made it. It can call
-    /// the client.
+    /// the client. It must not throw or panic: the change is saved already, and the call that made it
+    /// would fail.
     fn changed(&self, change: Change);
 }
 
@@ -108,6 +113,7 @@ struct Listeners {
 }
 
 /// One account on one device. Each account has its own file.
+#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct Client {
     // ponytail: one connection, so a read waits for a long pull to be applied. Add a second one for
     // reads when a first pull makes an app wait.
@@ -127,6 +133,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg_attr(feature = "uniffi", uniffi::export)]
 impl Client {
     /// Opens the store at `path`, or makes it. It does not need the server, which can be under a
     /// path, like `https://example.com/dorure`.
@@ -134,6 +141,7 @@ impl Client {
         clippy::needless_pass_by_value,
         reason = "a binding gives owned values"
     )]
+    #[cfg_attr(feature = "uniffi", uniffi::constructor)]
     pub fn open(path: String, server_url: String, token: String) -> Result<Arc<Self>, Error> {
         let net = Net::new(&server_url, &token)?;
         Ok(Arc::new(Self {
@@ -159,7 +167,9 @@ impl Client {
     pub fn unsubscribe(&self, subscription: u64) {
         lock(&self.listeners).list.remove(&subscription);
     }
+}
 
+impl Client {
     fn store(&self) -> MutexGuard<'_, Store> {
         lock(&self.store)
     }

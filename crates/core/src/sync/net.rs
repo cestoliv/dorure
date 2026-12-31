@@ -246,9 +246,12 @@ fn read(message: Option<Result<Message, tungstenite::Error>>) -> Result<Option<S
 }
 
 /// These need a tokio runtime with its timers and its network, of any kind.
+#[cfg_attr(feature = "uniffi", uniffi::export(async_runtime = "tokio"))]
 impl Client {
     /// Sends the queue, then fetches what changed. Calls run one after the other. Dropping it is
     /// safe at any point: the next one repeats what was not finished.
+    ///
+    /// In Kotlin, the work runs on the dispatcher of the caller, so call it on `Dispatchers.IO`.
     pub async fn sync(&self) -> Result<(), Error> {
         let _turn = self.turn.lock().await;
         self.push().await?;
@@ -262,7 +265,9 @@ impl Client {
         self.notify(&change);
         Ok(())
     }
+}
 
+impl Client {
     /// Only the holder of the turn settles, so the queue keeps its first operations meanwhile.
     async fn push(&self) -> Result<(), Error> {
         let client_id = self.store().client_id();
@@ -322,7 +327,10 @@ impl Client {
             }
         }
     }
+}
 
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+impl Client {
     /// Ends every `run` that was called before, at once. Without one it does nothing: a later `run`
     /// starts as usual.
     pub fn stop(&self) {
@@ -335,7 +343,9 @@ impl Client {
         self.net.renew();
         self.wakes.notify_one();
     }
+}
 
+impl Client {
     /// Returns when the token has ended.
     async fn follow(&self) -> Error {
         let mut wait = FIRST_WAIT;

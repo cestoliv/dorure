@@ -1,0 +1,10 @@
+{
+  "name": "dorure",
+  "private": true,
+  "scripts": {
+    "e2e": "argent e2e run e2e/flows --recursive --output target/e2e"
+  },
+  "devDependencies": {
+    "@swmansion/argent": "0.40.0"
+  }
+}

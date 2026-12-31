@@ -1,0 +1,8 @@
+[bindings.kotlin]
+package_name = "fr.chevro.dorure.domain"
+
+# The Swift files of both crates go into one module, with one FFI module.
+[bindings.swift]
+module_name = "DorureDomain"
+ffi_module_name = "DorureCoreFFI"
+ffi_module_filename = "DorureDomainFFI"

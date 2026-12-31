@@ -11,6 +11,7 @@ use super::{Client, Error, query::find, store::Write};
 
 /// A place among the rows under the same parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Spot {
     First,
     Last,
@@ -19,6 +20,7 @@ pub enum Spot {
 
 /// Each edit has all the fields that only make sense together.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TaskEdit {
     Title(String),
     /// In Markdown.
@@ -49,6 +51,7 @@ pub enum TaskEdit {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ProjectEdit {
     Name(String),
     Color(Option<String>),
@@ -58,6 +61,7 @@ pub enum ProjectEdit {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum LabelEdit {
     Name(String),
     Color(Option<String>),
@@ -177,6 +181,7 @@ impl Write<'_> {
 
 /// Each `edit_*` call applies all its edits or none, and queues one operation per edit, so that the
 /// server can refuse one and take the others.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
 impl Client {
     /// Returns the id. Without a position, the project goes last under its parent.
     pub fn create_project(&self, workspace_id: Uuid, mut new: NewProject) -> Result<Uuid, Error> {
@@ -330,7 +335,9 @@ impl Client {
     pub fn delete_comment(&self, id: Uuid) -> Result<(), Error> {
         self.delete(EntityKind::Comment, id, &Command::DeleteComment { id })
     }
+}
 
+impl Client {
     fn delete(&self, kind: EntityKind, id: Uuid, command: &Command) -> Result<(), Error> {
         self.write(|write| {
             let workspace_id = write.workspace_of(kind, id)?;

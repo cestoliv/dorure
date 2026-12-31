@@ -2,5 +2,12 @@
 # Kill a hung test after 60 seconds.
 slow-timeout = { period = "30s", terminate-after = 2 }
 
+# It builds the library as the apps do, from nothing on CI. It runs alone, because the build would
+# slow the other tests down until they are killed.
+[[profile.default.overrides]]
+filter = "package(dorure-core) and binary(bindings)"
+slow-timeout = { period = "60s", terminate-after = 10 }
+threads-required = "num-cpus"
+
 [profile.ci]
 fail-fast = false

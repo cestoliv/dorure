@@ -1,0 +1,12 @@
+[bindings.kotlin]
+package_name = "fr.chevro.dorure.core"
+
+# A Kotlin exception has a `message` of its own.
+[bindings.kotlin.rename]
+"CoreError.Refused.message" = "detail"
+"CoreError.Offline.message" = "detail"
+"CoreError.Server.message" = "detail"
+"CoreError.Storage.message" = "detail"
+
+[bindings.swift]
+module_name = "DorureCore"
