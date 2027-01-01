@@ -31,7 +31,9 @@ pub fn outputs(design_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
     let icons = Icons::parse(&read("icons.json")?).map_err(|e| format!("icons.json: {e}"))?;
     let emoji = read("emoji.tsv")?;
     check_emoji(&emoji).map_err(|e| format!("emoji.tsv: {e}"))?;
-    let licences = plain_text(&read("THIRD-PARTY.md")?);
+    let licences = [read("THIRD-PARTY.md")?, read("THIRD-PARTY-RUST.md")?]
+        .map(|notices| plain_text(&notices))
+        .join("\n");
 
     let apple = Path::new(APPLE);
     let android = Path::new(ANDROID);
@@ -55,20 +57,36 @@ pub fn outputs(design_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
 }
 
 /// The notices without Markdown. Each paragraph is one line, so that it wraps on a phone.
-// ponytail: it also joins the items of a list and drops a `# ` line in a licence. The MIT text has
-// neither. Keep the lines of a fenced block when a notice needs them.
+// ponytail: it also joins the items of a list, which stays readable. Keep the lines of a fenced
+// block when a notice needs them.
 fn plain_text(markdown: &str) -> String {
-    let text = markdown
-        .lines()
-        .filter(|line| !line.starts_with("# ") && !line.starts_with("```"))
-        .map(|line| line.trim_start_matches("## ").replace('`', ""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let paragraphs: Vec<_> = text
-        .split("\n\n")
-        .map(|paragraph| paragraph.trim().replace('\n', " "))
-        .filter(|paragraph| !paragraph.is_empty())
-        .collect();
+    let mut in_licence = false;
+    let mut paragraphs = vec![String::new()];
+    for line in markdown.lines() {
+        if line.starts_with("```") {
+            in_licence = !in_licence;
+            continue;
+        }
+        // The text of a licence can look like Markdown.
+        let line = match line.strip_prefix("## ") {
+            _ if in_licence => line.to_owned(),
+            Some(title) => title.replace('`', ""),
+            None if line.starts_with("# ") => continue,
+            None => line.replace('`', ""),
+        };
+        if line.trim().is_empty() {
+            paragraphs.push(String::new());
+        }
+        for word in line.split_whitespace() {
+            if let Some(paragraph) = paragraphs.last_mut() {
+                if !paragraph.is_empty() {
+                    paragraph.push(' ');
+                }
+                paragraph.push_str(word);
+            }
+        }
+    }
+    paragraphs.retain(|paragraph| !paragraph.is_empty());
     paragraphs.join("\n\n") + "\n"
 }
 

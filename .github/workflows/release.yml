@@ -1,0 +1,124 @@
+# Builds the signed macOS and Android apps of a version tag, and publishes them in one GitHub
+# release. The installed apps look at the latest release, so it appears only when it has every file.
+# The iOS app is not here, because it names the devices of its owner, and everyone can download the files of a public
+# repository. See RELEASING.md.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+      # The apps take their version from Cargo.toml.
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ "$GITHUB_REF_NAME" = "v$version" ] \
+            || { echo "::error::the tag is $GITHUB_REF_NAME, and Cargo.toml has $version"; exit 1; }
+
+  macos:
+    needs: version
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      XCODEGEN_VERSION: 2.49.1
+      DORURE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+    steps:
+      - *checkout
+      - run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o xcodegen.zip "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c
+          unzip -q xcodegen.zip
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      # Before the secrets, so that no build script or macro of a crate runs next to them. The next
+      # script then takes the result from the cache of cargo.
+      - run: apps/apple/build-core.sh
+      # A keychain of its own, because the one of the runner asks for a password.
+      - env:
+          CERTIFICATES: ${{ secrets.APPLE_CERTIFICATES }}
+          CERTIFICATES_PASSWORD: ${{ secrets.APPLE_CERTIFICATES_PASSWORD }}
+        run: |
+          keychain=$RUNNER_TEMP/release.keychain-db
+          password=$(uuidgen)
+          base64 -d <<< "$CERTIFICATES" > "$RUNNER_TEMP/certificates.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificates.p12" -P "$CERTIFICATES_PASSWORD" -f pkcs12 -T /usr/bin/codesign -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/certificates.p12"
+      - run: apps/apple/build-mac.sh
+        env:
+          DORURE_APPLE_ID: ${{ secrets.APPLE_ID }}
+          DORURE_APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          DORURE_SPARKLE_KEY: ${{ secrets.SPARKLE_KEY }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: |
+            target/macos/Dorure.dmg
+            target/macos/appcast.xml
+          if-no-files-found: error
+
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      # It is large, and a download can arrive damaged.
+      - run: |
+          for _ in 1 2 3; do
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;27.1.12297006" > /dev/null && exit
+          done
+          exit 1
+      - run: rustup toolchain install
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      # Before the secrets, as in the job above.
+      - run: ./gradlew :core:buildCore
+        working-directory: apps/android
+      - env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          DORURE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        # Gradle would keep the password in its configuration cache.
+        run: |
+          base64 -d <<< "$KEYSTORE" > "$RUNNER_TEMP/release.keystore"
+          DORURE_KEYSTORE="$RUNNER_TEMP/release.keystore" ./gradlew --no-configuration-cache assembleRelease
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
+          mv app/build/outputs/apk/release/app-release.apk Dorure.apk
+        working-directory: apps/android
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: apps/android/Dorure.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      # It stays a draft until all the files are there.
+      - run: gh release create "$GITHUB_REF_NAME" files/* --verify-tag --generate-notes --title "Dorure ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

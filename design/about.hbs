@@ -1,0 +1,12 @@
+# Notices of the Rust crates in the apps
+
+{{#each licenses}}
+## {{{name}}}
+
+Used by{{#each used_by}}{{#unless @first}},{{/unless}} {{crate.name}} {{crate.version}}{{/each}}.
+
+```text
+{{{text}}}
+```
+
+{{/each}}

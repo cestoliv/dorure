@@ -32,6 +32,9 @@ Without them, a build has an optimized core for both. The debug APK has the debu
 machine as its signature, and it lands in `app/build/outputs/apk/debug/`. With more than one device, set
 `ANDROID_SERIAL`, because Gradle runs the tests on all of them.
 
+A release APK has a signature only with the key of the releases, and only then does the app look for
+updates. See [RELEASING.md](../../RELEASING.md).
+
 ## Run it against a local server
 
 From the root of the repo, with the Postgres of `CLAUDE.md`:

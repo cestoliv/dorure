@@ -5,7 +5,7 @@ The Apple and Android apps share these files:
 - `tokens.json`: colours, spacing, radii and text styles.
 - `icons.json`: the Phosphor icons, with their SVG paths.
 - `emoji.tsv`: the emoji of the picker.
-- `THIRD-PARTY.md`: the licences that the apps show.
+- `THIRD-PARTY.md` and `THIRD-PARTY-RUST.md`: the licences that the apps show.
 
 After a change, write the Swift and Kotlin files again and commit them:
 
@@ -51,5 +51,17 @@ The list comes from `en/data.json` of the npm package `emojibase-data` 18.0.0. I
 holds the base emoji up to Emoji 15.0, in the order of the package. Skin tones,
 the `component` group and lone regional indicators are left out.
 
-`THIRD-PARTY.md` holds the licences of both sources. The apps show its text, so add the
-notice of each new source to it.
+## Licences
+
+The apps show `THIRD-PARTY.md` and then `THIRD-PARTY-RUST.md`.
+
+- When you add a source to this folder or a library to an app, add its notice to
+  `THIRD-PARTY.md`.
+- `THIRD-PARTY-RUST.md` has the crates of the core. After a change of `Cargo.lock`, write it again
+  with `cargo-about` 0.9.3 (`cargo install cargo-about --version 0.9.3 --locked --features cli`), and
+  then run the command above:
+
+  ```sh
+  cargo about generate --locked --fail -m crates/core/Cargo.toml -c design/about.toml \
+    --features uniffi design/about.hbs -o design/THIRD-PARTY-RUST.md
+  ```

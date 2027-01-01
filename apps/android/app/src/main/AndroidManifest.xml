@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
     <!-- To sync at once when the network is back. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- The app installs its own updates, because it is in no store. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- A copy of the store on another device would have the same clock node, and the server could
          not tell their changes apart. So nothing leaves this device. From Android 12 on, a transfer
          to a new device ignores allowBackup and follows the rules. -->

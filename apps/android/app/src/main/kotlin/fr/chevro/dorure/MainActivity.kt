@@ -21,8 +21,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val account = (application as DorureApp).account
-        setContent { DorureTheme { Dorure(account) } }
+        val app = application as DorureApp
+        // Not after a rotation. A new process can have a saved state too.
+        if (savedInstanceState == null || !app.updates.hasChecked) app.updates.check()
+        setContent {
+            DorureTheme {
+                Dorure(app.account)
+                UpdateDialog(app.updates)
+            }
+        }
     }
 }
 
