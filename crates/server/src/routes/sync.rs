@@ -421,12 +421,16 @@ async fn changes(
         deleted: Vec::new(),
     };
     // What changed and has no live row is gone. The workspace, its members and its bots stay, and a
-    // device holds no attachments.
+    // device holds no attachments and no runs.
     let mut gone = named.unwrap_or_default();
     gone.retain(|(kind, _)| {
         !matches!(
             kind,
-            EntityKind::Workspace | EntityKind::Member | EntityKind::Bot | EntityKind::Attachment
+            EntityKind::Workspace
+                | EntityKind::Member
+                | EntityKind::Bot
+                | EntityKind::Attachment
+                | EntityKind::Run
         )
     });
     macro_rules! live {

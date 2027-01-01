@@ -5,8 +5,8 @@ use std::{
 
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{
-    NewTask, Status, Task, TaskPatch, TaskView, check_close, check_transition, creates_cycle,
-    out_of_scope_labels,
+    LinkKind, NewLink, NewTask, Status, Task, TaskPatch, TaskView, check_close, check_transition,
+    creates_cycle, out_of_scope_labels,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -14,7 +14,7 @@ use sqlx::{PgConnection, PgExecutor, types::Json as Row};
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use super::{closing, labels, projects};
+use super::{closing, labels, links, projects, runs};
 use crate::{
     AppState,
     auth::{Anyone, Person, Scope},
@@ -141,6 +141,84 @@ async fn check_assignee(write: &mut Write, scope: &Scope, assignee: Uuid) -> Res
     Ok(())
 }
 
+/// Checks a new delegate, because the foreign key accepts a deleted bot. The key refuses a person.
+async fn check_delegate(write: &mut Write, scope: &Scope, delegate: Uuid) -> Result<(), Error> {
+    let deleted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM actors WHERE workspace_id = $1 AND id = $2 AND deactivated_at IS NOT NULL
+        )",
+    )
+    .bind(scope.workspace_id)
+    .bind(delegate)
+    .fetch_one(write.conn())
+    .await?;
+    if deleted {
+        return Err(Error::unprocessable(
+            "invalid_reference",
+            "the delegate was deleted",
+        ));
+    }
+    Ok(())
+}
+
+/// The direct subtasks, in order.
+pub(super) async fn children(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    parent: Uuid,
+) -> Result<Vec<Task>, Error> {
+    let tasks: Vec<Row<Task>> = sqlx::query_scalar(concat!(
+        select!(),
+        " AND r.parent_task_id = $2 ORDER BY r.position"
+    ))
+    .bind(scope.workspace_id)
+    .bind(parent)
+    .fetch_all(db)
+    .await?;
+    Ok(tasks.into_iter().map(|Row(task)| task).collect())
+}
+
+/// Sets the status of an open task as a side effect, without the rules and the clock of a request.
+pub(super) async fn set_status(
+    write: &mut Write,
+    scope: &Scope,
+    id: Uuid,
+    from: Status,
+    to: Status,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE tasks SET status = $3, updated_at = statement_timestamp()
+         WHERE workspace_id = $1 AND id = $2",
+    )
+    .bind(scope.workspace_id)
+    .bind(id)
+    .bind(to.as_str())
+    .execute(write.conn())
+    .await?;
+    let (before, after) = (json!({"status": from}), json!({"status": to}));
+    write
+        .event("task", id, "updated", Some(&before), Some(&after))
+        .await
+}
+
+/// A delegated task starts with a run, so a bot cannot make one that is In progress.
+fn check_start(new: &NewTask) -> Result<(), Error> {
+    if new.delegate_id.is_some() && new.status == Status::InProgress {
+        return Err(runs::no_run());
+    }
+    Ok(())
+}
+
+/// A bot works only on the tasks it is the delegate of, and on those it made.
+pub(super) async fn find_for(write: &mut Write, scope: &Scope, id: Uuid) -> Result<Task, Error> {
+    let task = find(write.conn(), scope, id).await?;
+    let bot = scope.actor_id;
+    if scope.user_id.is_none() && task.delegate_id != Some(bot) && task.created_by != bot {
+        return Err(Error::forbidden());
+    }
+    Ok(task)
+}
+
 /// Two queries, however many tasks there are.
 pub(super) async fn views(
     db: &mut PgConnection,
@@ -168,7 +246,11 @@ pub(super) async fn views(
     Ok(tasks.into_iter().map(view).collect())
 }
 
-async fn view(db: &mut PgConnection, scope: &Scope, task: Task) -> Result<TaskView, Error> {
+pub(super) async fn view(
+    db: &mut PgConnection,
+    scope: &Scope,
+    task: Task,
+) -> Result<TaskView, Error> {
     let mut views = views(db, scope, vec![task]).await?;
     Ok(views.pop().expect("one view per task"))
 }
@@ -314,6 +396,9 @@ pub(super) async fn create(
     new.position = Some(position);
     let assignee = *new.assignee_id.get_or_insert(scope.actor_id);
     check_assignee(write, scope, assignee).await?;
+    if let Some(delegate) = new.delegate_id {
+        check_delegate(write, scope, delegate).await?;
+    }
     new.description_md.get_or_insert_default();
     let id = sqlx::query_scalar(concat!(
         "INSERT INTO tasks (id, workspace_id, created_by, project_id, parent_task_id, title,
@@ -347,7 +432,8 @@ pub(super) async fn create(
 }
 
 /// A subtask takes the project of its parent. Without a project and a parent, the task goes to the
-/// Inbox. Without a position, it goes last.
+/// Inbox. Without a position, it goes last. A bot can only add subtasks, to a task it is the delegate
+/// of or made, and they get the assignee of their parent.
 #[utoipa::path(post, path = "/v1/workspaces/{workspace_id}/tasks",
     params(("workspace_id" = Uuid, Path)),
     request_body = NewTask,
@@ -355,11 +441,57 @@ pub(super) async fn create(
 )]
 pub async fn create_task(
     State(state): State<AppState>,
-    Person(scope): Person,
-    Json(new): Json<NewTask>,
+    Anyone(scope): Anyone,
+    Json(mut new): Json<NewTask>,
 ) -> Result<(StatusCode, Json<TaskView>), Error> {
     let mut write = Write::begin(&state, &scope).await?;
+    if scope.user_id.is_none() {
+        let parent = new.parent_task_id.ok_or_else(Error::forbidden)?;
+        let parent = find_for(&mut write, &scope, parent).await?;
+        new.assignee_id.get_or_insert(parent.assignee_id);
+        check_start(&new)?;
+    }
     let task = create(&mut write, &scope, None, new).await?;
+    let view = view(write.conn(), &scope, task).await?;
+    write.commit().await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Create a task that starts when the task in the path closes. It is a Draft until then, and it goes
+/// to the same project unless the request names another place. A bot can do it for a task it is the
+/// delegate of or made, and the new task gets the same assignee.
+#[utoipa::path(post, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}/follow-ups",
+    params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
+    request_body = NewTask,
+    responses((status = 201, body = TaskView), (status = "4XX", body = Error)),
+)]
+pub async fn create_follow_up(
+    State(state): State<AppState>,
+    Anyone(scope): Anyone,
+    Path(TaskPath { task_id }): Path<TaskPath>,
+    Json(mut new): Json<NewTask>,
+) -> Result<(StatusCode, Json<TaskView>), Error> {
+    let mut write = Write::begin(&state, &scope).await?;
+    let source = find_for(&mut write, &scope, task_id).await?;
+    if let Some(parent) = new.parent_task_id {
+        find_for(&mut write, &scope, parent).await?;
+    } else {
+        new.project_id = new.project_id.or(source.project_id);
+    }
+    if scope.user_id.is_none() {
+        new.assignee_id.get_or_insert(source.assignee_id);
+        check_start(&new)?;
+    }
+    // Only a Draft starts by itself, and only when a predecessor closes.
+    if new.status == Status::Todo && !source.status.is_closed() {
+        new.status = Status::Draft;
+    }
+    let task = create(&mut write, &scope, None, new).await?;
+    let link = NewLink {
+        kind: LinkKind::NextToStart,
+        target_task_id: task.id,
+    };
+    links::create(&mut write, &scope, None, task_id, link).await?;
     let view = view(write.conn(), &scope, task).await?;
     write.commit().await?;
     Ok((StatusCode::CREATED, Json(view)))
@@ -463,6 +595,12 @@ pub(super) async fn update(
     if wanted.assignee_id != before.assignee_id {
         check_assignee(write, scope, wanted.assignee_id).await?;
     }
+    let delegate = wanted
+        .delegate_id
+        .filter(|_| wanted.delegate_id != before.delegate_id);
+    if let Some(delegate) = delegate {
+        check_delegate(write, scope, delegate).await?;
+    }
     check_transition(before.status, wanted.status)?;
     check_close(wanted.status, wanted.close_reason.as_ref())?;
     let old_other = closing::other_task(before.close_reason.as_ref());
@@ -516,7 +654,8 @@ pub(super) async fn update(
     Ok(after)
 }
 
-/// Closing a task starts its follow-ups. A task takes its subtasks along to another project.
+/// Closing a task starts its follow-ups. A task takes its subtasks along to another project. A bot can
+/// only set In progress or Error and close, on a task it is the delegate of or made.
 #[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}",
     params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
     request_body = TaskPatch,
@@ -524,11 +663,28 @@ pub(super) async fn update(
 )]
 pub async fn update_task(
     State(state): State<AppState>,
-    Person(scope): Person,
+    Anyone(scope): Anyone,
     Path(TaskPath { task_id }): Path<TaskPath>,
     Json(patch): Json<TaskPatch>,
 ) -> Result<Json<TaskView>, Error> {
+    // It names every other field, so a new one is refused too.
+    let only_status = TaskPatch {
+        status: patch.status,
+        close_reason: patch.close_reason.clone(),
+        ..TaskPatch::default()
+    };
+    let bot_may =
+        patch == only_status && !matches!(patch.status, Some(Status::Draft | Status::Todo));
+    if scope.user_id.is_none() && !bot_may {
+        return Err(Error::forbidden());
+    }
     let mut write = Write::begin(&state, &scope).await?;
+    if scope.user_id.is_none() {
+        let task = find_for(&mut write, &scope, task_id).await?;
+        if patch.status == Some(Status::InProgress) {
+            runs::started(&mut write, &scope, &task).await?;
+        }
+    }
     let task = update(&mut write, &scope, task_id, patch).await?;
     let view = view(write.conn(), &scope, task).await?;
     write.commit().await?;

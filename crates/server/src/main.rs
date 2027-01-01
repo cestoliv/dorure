@@ -2,7 +2,7 @@
 
 use std::env;
 
-use dorure_server::{AppState, Config, MIGRATOR, S3, app, invite_admin};
+use dorure_server::{AppState, Config, MIGRATOR, S3, app, invite_admin, worker};
 use sqlx::PgPool;
 use tokio::{net::TcpListener, signal};
 
@@ -49,17 +49,23 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         &var("DORURE_S3_ACCESS_KEY_ID")?,
         &var("DORURE_S3_SECRET_ACCESS_KEY")?,
     )?;
-    let config = Config::new(
+    let mut config = Config::new(
         &var("DORURE_PUBLIC_URL")?,
         &var("DORURE_SMTP_URL")?,
         &var("DORURE_MAIL_FROM")?,
         s3,
     )?;
+    config.private_webhooks = match var("DORURE_WEBHOOK_PRIVATE").as_deref() {
+        Ok("true") => true,
+        Ok("false") | Err(_) => false,
+        Ok(_) => return Err("DORURE_WEBHOOK_PRIVATE: expected true or false".into()),
+    };
     let listen = var("DORURE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".to_owned());
     let state = AppState::new(database().await?, config);
 
     let listener = TcpListener::bind(&listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
+    tokio::spawn(worker::run(state.clone()));
     axum::serve(listener, app(state))
         .with_graceful_shutdown(async {
             if let Err(error) = signal::ctrl_c().await {

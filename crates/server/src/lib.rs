@@ -13,6 +13,8 @@ mod mail;
 mod password;
 mod routes;
 mod s3;
+mod webhook;
+pub mod worker;
 
 pub use routes::{app, invite_admin};
 pub use s3::S3;
@@ -24,6 +26,7 @@ pub struct AppState {
     pub pool: sqlx::PgPool,
     pub config: Arc<Config>,
     attempts: Arc<password::Attempts>,
+    webhooks: reqwest::Client,
     /// Tells the sockets that a workspace changed. A receiver that is late misses nothing, because
     /// it looks at the database.
     // ponytail: only this process hears it. Use LISTEN and NOTIFY for a second one.
@@ -34,6 +37,7 @@ impl AppState {
     pub fn new(pool: sqlx::PgPool, config: Config) -> Self {
         Self {
             pool,
+            webhooks: webhook::client(config.private_webhooks),
             config: Arc::new(config),
             attempts: Arc::default(),
             commits: broadcast::Sender::new(1),
@@ -47,6 +51,9 @@ pub struct Config {
     pub smtp: AsyncSmtpTransport<Tokio1Executor>,
     pub mail_from: Mailbox,
     pub s3: S3,
+    /// Lets webhooks go to loopback and private addresses. Any owner of a workspace can set a
+    /// webhook and read its answers, so it opens the network of the server to them.
+    pub private_webhooks: bool,
 }
 
 impl Config {
@@ -69,6 +76,7 @@ impl Config {
             smtp,
             mail_from,
             s3,
+            private_webhooks: false,
         })
     }
 }

@@ -27,6 +27,7 @@ const ME: Uuid = Uuid::from_u128(2);
 const OTHER: Uuid = Uuid::from_u128(3);
 const REMOVED: Uuid = Uuid::from_u128(4);
 const BOT: Uuid = Uuid::from_u128(5);
+const DELETED_BOT: Uuid = Uuid::from_u128(6);
 const UNKNOWN: Uuid = Uuid::from_u128(99);
 
 /// 2026-03-01, 08:00.
@@ -150,6 +151,19 @@ impl Device {
 }
 
 fn pulled(fill: impl FnOnce(&mut WorkspaceChanges)) -> Pulled {
+    let bot = |id, deactivated_at| Bot {
+        id,
+        workspace_id: WORKSPACE,
+        name: "Robot".into(),
+        icon: None,
+        color: None,
+        webhook_url: None,
+        ack_timeout_minutes: 5,
+        max_concurrent_runs: 3,
+        created_at: now(),
+        updated_at: now(),
+        deactivated_at,
+    };
     let member = |id, name: &str, deactivated_at| Member {
         id,
         user_id: id,
@@ -174,13 +188,7 @@ fn pulled(fill: impl FnOnce(&mut WorkspaceChanges)) -> Pulled {
             member(OTHER, "basil", None),
             member(REMOVED, "thyme", Some(now())),
         ],
-        bots: vec![Bot {
-            id: BOT,
-            workspace_id: WORKSPACE,
-            name: "Robot".into(),
-            created_at: now(),
-            updated_at: now(),
-        }],
+        bots: vec![bot(BOT, None), bot(DELETED_BOT, Some(now()))],
         projects: vec![],
         labels: vec![],
         tasks: vec![],
@@ -514,6 +522,10 @@ fn local_rules_refuse_and_queue_nothing() {
         ),
         ("invalid_reference", new(|new| new.assignee_id = Some(BOT))),
         ("invalid_reference", new(|new| new.delegate_id = Some(ME))),
+        (
+            "invalid_reference",
+            new(|new| new.delegate_id = Some(DELETED_BOT)),
+        ),
         (
             "invalid_reference",
             new(|new| new.label_ids = vec![UNKNOWN]),
@@ -1484,6 +1496,33 @@ async fn a_full_store_is_broken_until_a_good_sync() {
     assert_eq!(connections(), 1);
     assert_eq!(device.titles(TaskQuery::default()), ["Paint", "Clean"]);
     assert_eq!(device.pending_count(), Ok(0));
+}
+
+#[test]
+fn a_store_from_before_the_bot_settings_opens() {
+    let folder = tempfile::tempdir().unwrap();
+    let old = rusqlite::Connection::open(folder.path().join("dorure.db")).unwrap();
+    old.execute_batch(include_str!("schema.sql")).unwrap();
+    old.execute_batch(
+        r#"PRAGMA user_version = 1;
+        INSERT INTO meta VALUES ('cursor', 'old');
+        INSERT INTO entities (kind, id, workspace_id, base, view, dirty) VALUES
+            ('bot', 'a', 'w', '{"name": "Robot"}', '{"name": "Robot"}', 0),
+            ('label', 'b', 'w', '{}', '{}', 0);"#,
+    )
+    .unwrap();
+    open(&folder);
+    let left: String = old
+        .query_row("SELECT group_concat(kind) FROM entities", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let cursor: String = old
+        .query_row("SELECT value FROM meta WHERE key = 'cursor'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!((left.as_str(), cursor.as_str()), ("label", ""));
 }
 
 #[test]

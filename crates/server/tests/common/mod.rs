@@ -42,14 +42,20 @@ impl App {
     }
 
     pub fn router(pool: &PgPool, smtp_url: &str) -> Router {
-        let config = Config::new(
+        app(Self::state(pool, smtp_url))
+    }
+
+    pub fn state(pool: &PgPool, smtp_url: &str) -> AppState {
+        let mut config = Config::new(
             "https://dorure.test/",
             smtp_url,
             "Dorure <dorure@dorure.test>",
             s3().expect("an S3"),
         )
         .expect("a config");
-        app(AppState::new(pool.clone(), config))
+        // The receiver of the webhooks is on this machine.
+        config.private_webhooks = true;
+        AppState::new(pool.clone(), config)
     }
 
     /// Waits for the next message to the address and removes it.

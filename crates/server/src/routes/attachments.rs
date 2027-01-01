@@ -5,7 +5,7 @@ use dorure_domain::{
     Attachment, AttachmentDownload, AttachmentUpload, Comment, NewAttachment, attachment_ids,
 };
 use serde::Deserialize;
-use sqlx::types::Json as Row;
+use sqlx::{PgExecutor, types::Json as Row};
 use uuid::Uuid;
 
 use super::tasks::{self, TaskPath};
@@ -48,6 +48,23 @@ pub(super) async fn tie(write: &mut Write, scope: &Scope, comment: &Comment) -> 
     .execute(write.conn())
     .await?;
     Ok(())
+}
+
+/// The files of a task and of its comments, oldest first.
+pub(super) async fn of_task(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    task_id: Uuid,
+) -> Result<Vec<Row<Attachment>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(r) FROM (SELECT ",
+        columns!(),
+        " FROM attachments WHERE workspace_id = $1 AND task_id = $2) r ORDER BY r.id"
+    ))
+    .bind(scope.workspace_id)
+    .bind(task_id)
+    .fetch_all(db)
+    .await?)
 }
 
 /// Declare a file of a task, and get the URL to send its bytes to.

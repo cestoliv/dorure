@@ -9,13 +9,16 @@ mod attachments;
 mod bots;
 mod closing;
 mod comments;
+mod deliveries;
 mod invitations;
 mod labels;
 mod links;
 mod members;
 mod oauth;
 mod pages;
+mod payload;
 mod projects;
+pub(crate) mod runs;
 mod search;
 mod sync;
 mod tasks;
@@ -23,6 +26,7 @@ mod tokens;
 mod workspaces;
 
 pub use invitations::invite_admin;
+pub(crate) use payload::build as payload;
 
 #[derive(OpenApi)]
 #[openapi(info(title = "Dorure"))]
@@ -61,7 +65,16 @@ pub fn app(state: AppState) -> Router {
         ))
         .routes(routes!(invitations::delete_invitation))
         .routes(routes!(bots::list_bots, bots::create_bot))
-        .routes(routes!(bots::update_bot))
+        .routes(routes!(bots::update_bot, bots::delete_bot))
+        .routes(routes!(bots::get_bot_secret, bots::rotate_bot_secret))
+        .routes(routes!(deliveries::list_deliveries))
+        .routes(routes!(deliveries::send_test_event))
+        .routes(routes!(deliveries::redeliver))
+        .routes(routes!(runs::list_runs))
+        .routes(routes!(runs::list_inbox))
+        .routes(routes!(runs::claim_run))
+        .routes(routes!(runs::acknowledge_run))
+        .routes(routes!(runs::ask_question))
         .routes(routes!(bots::list_bot_tokens, bots::create_bot_token))
         .routes(routes!(bots::delete_bot_token))
         .routes(routes!(projects::list_projects, projects::create_project))
@@ -76,6 +89,7 @@ pub fn app(state: AppState) -> Router {
             tasks::update_task,
             tasks::delete_task
         ))
+        .routes(routes!(tasks::create_follow_up))
         .routes(routes!(labels::list_labels, labels::create_label))
         .routes(routes!(
             labels::get_label,

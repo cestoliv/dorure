@@ -1324,7 +1324,32 @@ async fn openapi_lists_every_route(pool: PgPool) {
             vec!["delete"],
         ),
         (format!("{workspace}/bots"), vec!["get", "post"]),
-        (format!("{workspace}/bots/{{bot_id}}"), vec!["patch"]),
+        (
+            format!("{workspace}/bots/{{bot_id}}"),
+            vec!["patch", "delete"],
+        ),
+        (
+            format!("{workspace}/bots/{{bot_id}}/secret"),
+            vec!["get", "post"],
+        ),
+        (
+            format!("{workspace}/bots/{{bot_id}}/deliveries"),
+            vec!["get"],
+        ),
+        (format!("{workspace}/bots/{{bot_id}}/test"), vec!["post"]),
+        (
+            format!("{workspace}/deliveries/{{delivery_id}}/redeliver"),
+            vec!["post"],
+        ),
+        (format!("{workspace}/runs"), vec!["get"]),
+        ("/v1/bots/me/inbox".to_owned(), vec!["get"]),
+        ("/v1/runs/{run_id}/claim".to_owned(), vec!["post"]),
+        ("/v1/runs/{run_id}/ack".to_owned(), vec!["post"]),
+        ("/v1/runs/{run_id}/question".to_owned(), vec!["post"]),
+        (
+            format!("{workspace}/tasks/{{task_id}}/follow-ups"),
+            vec!["post"],
+        ),
         (
             format!("{workspace}/bots/{{bot_id}}/tokens"),
             vec!["get", "post"],

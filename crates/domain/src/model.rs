@@ -158,6 +158,7 @@ pub enum EntityKind {
     Link,
     Comment,
     Attachment,
+    Run,
 }
 
 impl EntityKind {
@@ -172,6 +173,65 @@ impl EntityKind {
             Self::Link => "link",
             Self::Comment => "comment",
             Self::Attachment => "attachment",
+            Self::Run => "run",
+        }
+    }
+}
+
+/// How far a bot is with a task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub enum RunState {
+    /// In the queue of the bot, or on its way to it.
+    Pending,
+    /// The bot has it, and has to acknowledge it.
+    Delivered,
+    Acknowledged,
+    /// The task is In progress.
+    Active,
+    /// The bot asked a question, and waits for the comment of a person.
+    AwaitingInput,
+    /// The task was closed.
+    Done,
+    Error,
+    /// A person took the task back.
+    Cancelled,
+}
+
+impl RunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Acknowledged => "acknowledged",
+            Self::Active => "active",
+            Self::AwaitingInput => "awaiting_input",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub enum DeliveryStatus {
+    Pending,
+    Delivered,
+    Failed,
+    /// It was no longer needed.
+    Cancelled,
+}
+
+impl DeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -396,8 +456,18 @@ pub struct Bot {
     pub id: Uuid,
     pub workspace_id: Uuid,
     pub name: String,
+    /// With the colour, the avatar. As for a project.
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    /// Without one, the bot only pulls its inbox. Every member can read it, so it is no secret.
+    pub webhook_url: Option<String>,
+    /// How long the bot has to acknowledge a run.
+    pub ack_timeout_minutes: i16,
+    pub max_concurrent_runs: i16,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Set for a deleted bot.
+    pub deactivated_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -405,9 +475,18 @@ pub struct Bot {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct NewBot {
     pub name: String,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub webhook_url: Option<String>,
+    /// From 1 to 60.
+    #[serde(default = "five")]
+    pub ack_timeout_minutes: i16,
+    /// From 1 to 10.
+    #[serde(default = "three")]
+    pub max_concurrent_runs: i16,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BotPatch {
@@ -418,6 +497,209 @@ pub struct BotPatch {
     )]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub icon: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// Null makes the bot pull its inbox.
+    pub webhook_url: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub ack_timeout_minutes: Option<i16>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub max_concurrent_runs: Option<i16>,
+}
+
+/// The secrets that sign the webhooks of a bot. It has no `Debug`, so that no log can show them.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct BotSecret {
+    pub secret: String,
+    pub rotated_at: Option<Timestamp>,
+    /// It signs too, until `previous_expires_at`.
+    pub previous_secret: Option<String>,
+    pub previous_expires_at: Option<Timestamp>,
+}
+
+/// One try of a bot at a task. A retry is a new run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Run {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub task_id: Uuid,
+    pub bot_id: Uuid,
+    pub state: RunState,
+    /// Why it failed.
+    pub error: Option<String>,
+    /// The last question of the bot.
+    pub question_comment_id: Option<Uuid>,
+    /// The answers that the bot proposes.
+    pub choices: Vec<String>,
+    /// The answer to the last question.
+    pub answer_comment_id: Option<Uuid>,
+    pub created_at: Timestamp,
+    /// When it took one of the slots of the bot. Null in the queue.
+    pub dispatched_at: Option<Timestamp>,
+    /// When the bot got it, or the last answer.
+    pub delivered_at: Option<Timestamp>,
+    /// Without an acknowledgement before this, the run fails.
+    pub ack_by: Option<Timestamp>,
+    pub acknowledged_at: Option<Timestamp>,
+    pub started_at: Option<Timestamp>,
+    pub ended_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct RunView {
+    #[serde(flatten)]
+    pub run: Run,
+    /// From 1. Null outside the queue.
+    pub queue_position: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NewQuestion {
+    /// It becomes a comment on the task.
+    pub body_md: String,
+    /// At most 3.
+    #[serde(default)]
+    pub choices: Vec<String>,
+}
+
+/// One HTTP request of a delivery.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Attempt {
+    pub sent_at: Timestamp,
+    pub latency_ms: i64,
+    /// Null when there was no answer.
+    pub status: Option<u16>,
+    /// Why there was no answer.
+    pub error: Option<String>,
+    /// The start of the answer.
+    pub response: Option<String>,
+}
+
+/// One message to the webhook of a bot, with all its attempts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Delivery {
+    /// The `webhook-id`. It is the same for each attempt.
+    pub id: Uuid,
+    pub bot_id: Uuid,
+    /// Null for a test event.
+    pub run_id: Option<Uuid>,
+    pub task_id: Option<Uuid>,
+    /// The `type` of the payload.
+    pub event: String,
+    pub status: DeliveryStatus,
+    pub attempts: Vec<Attempt>,
+    pub next_attempt_at: Option<Timestamp>,
+    /// The body of the last attempt.
+    pub body: Option<String>,
+    pub created_at: Timestamp,
+}
+
+/// What a webhook sends, and what a claim answers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Payload {
+    /// 1. Another number means that a field changed its meaning or went away.
+    pub version: u8,
+    pub timestamp: Timestamp,
+    pub bot_id: Uuid,
+    pub workspace: Workspace,
+    #[serde(flatten)]
+    pub event: PayloadEvent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub enum PayloadEvent {
+    /// The bot can start.
+    #[serde(rename = "task.ready")]
+    TaskReady(Box<RunContext>),
+    /// A person answered the question of the bot.
+    #[serde(rename = "task.answered")]
+    TaskAnswered(Box<RunContext>),
+    #[serde(rename = "test.ping")]
+    TestPing,
+}
+
+impl PayloadEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TaskReady(_) => "task.ready",
+            Self::TaskAnswered(_) => "task.answered",
+            Self::TestPing => "test.ping",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct RunContext {
+    pub run: Run,
+    pub task: Task,
+    /// The names of the projects, from the root. Empty in the Inbox.
+    pub project_path: Vec<String>,
+    /// The labels that apply where the task is, with their prompts.
+    pub labels: Vec<Label>,
+    pub subtasks: Vec<Task>,
+    /// Oldest first.
+    pub comments: Vec<PayloadComment>,
+    pub links: Vec<PayloadLink>,
+    /// The files of the task and its comments. The URLs work for 15 minutes.
+    pub attachments: Vec<AttachmentDownload>,
+    /// The comment that answers the question of the bot.
+    pub answer: Option<Comment>,
+    /// The task in the app.
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PayloadComment {
+    #[serde(flatten)]
+    pub comment: Comment,
+    pub author_name: String,
+    pub author_is_bot: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PayloadLink {
+    #[serde(flatten)]
+    pub link: TaskLink,
+    /// The task at the other end.
+    pub other_task: Task,
 }
 
 // The types with a password or a secret have no `Debug`, so that no log can show it.
@@ -828,6 +1110,14 @@ fn lowest_priority() -> i16 {
     4
 }
 
+fn five() -> i16 {
+    5
+}
+
+fn three() -> i16 {
+    3
+}
+
 /// Runs only when the field is sent, so null reaches `T`. An `Option` takes it as `Some(None)`
 /// and any other type refuses it.
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
@@ -916,6 +1206,19 @@ mod tests {
             EntityKind::Link => "link",
             EntityKind::Comment => "comment",
             EntityKind::Attachment => "attachment",
+            EntityKind::Run => "run",
+            RunState::Pending => "pending",
+            RunState::Delivered => "delivered",
+            RunState::Acknowledged => "acknowledged",
+            RunState::Active => "active",
+            RunState::AwaitingInput => "awaiting_input",
+            RunState::Done => "done",
+            RunState::Error => "error",
+            RunState::Cancelled => "cancelled",
+            DeliveryStatus::Pending => "pending",
+            DeliveryStatus::Delivered => "delivered",
+            DeliveryStatus::Failed => "failed",
+            DeliveryStatus::Cancelled => "cancelled",
         }
     }
 
@@ -984,7 +1287,9 @@ mod tests {
             assert!(refuses::<LabelPatch>(json!({ field: null })), "{field}");
         }
         assert!(refuses::<WorkspacePatch>(json!({ "name": null })));
-        assert!(refuses::<BotPatch>(json!({ "name": null })));
+        for field in ["name", "ack_timeout_minutes", "max_concurrent_runs"] {
+            assert!(refuses::<BotPatch>(json!({ field: null })), "{field}");
+        }
         assert!(refuses::<CommentPatch>(json!({ "body_md": null })));
 
         // Absent stays fine for all of them.
