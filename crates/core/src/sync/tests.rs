@@ -9,10 +9,14 @@ use std::{
     time::Instant,
 };
 
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
 use dorure_domain::{
     Bot, CloseKind, CloseReason, Command, Comment, Deleted, HlcTime, LinkKind, Member, NewLabel,
-    NewLink, NewProject, NewTask, Operation, Pulled, PushResult, Rejection, Role, Status, Task,
-    TaskLink, TaskPatch, Workspace, WorkspaceChanges, WorkspaceKind,
+    NewLink, NewProject, NewTask, Operation, Pulled, Push, PushResult, Pushed, Rejection, Role,
+    Status, Task, TaskLink, TaskPatch, Workspace, WorkspaceChanges, WorkspaceKind,
 };
 use jiff::{Timestamp, civil::date};
 
@@ -1359,7 +1363,7 @@ fn listeners_hear_each_transaction_once() {
     };
     let change = Change {
         items: vec![item],
-        rejected: false,
+        ..Change::default()
     };
     assert_eq!(heard(), [(change.clone(), 1)]);
     let edits = vec![
@@ -1385,6 +1389,7 @@ fn listeners_hear_each_transaction_once() {
     let dismissed = Change {
         items: vec![],
         rejected: true,
+        ..Change::default()
     };
     assert_eq!(heard(), [(dismissed, 2)]);
 
@@ -1410,6 +1415,75 @@ fn a_panic_does_not_lock_the_client_out() {
     assert!(panicked.is_err());
     device.add_task("Buy milk");
     assert_eq!(device.pending_count().unwrap(), 1);
+}
+
+/// The server is made by hand, because only the connection of the client itself can be full.
+#[tokio::test]
+async fn a_full_store_is_broken_until_a_good_sync() {
+    let answer = Arc::new(Mutex::new(pulled(|changes| changes.full = true)));
+    let pull = {
+        let answer = answer.clone();
+        async move || Json(answer.lock().unwrap().clone())
+    };
+    let push = async |Json(push): Json<Push>| {
+        let results = push.operations.iter().map(|o| accepted(o.id)).collect();
+        Json(Pushed { results })
+    };
+    let router = Router::new()
+        .route("/v1/sync/pull", get(pull))
+        .route("/v1/sync/push", post(push));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("dorure.db").display().to_string();
+    let client = Client::open(path, url, "dct_a".into()).unwrap();
+    let device = Device { folder, client };
+    device.sync().await.unwrap();
+
+    let id = device.add_task("Paint");
+    *answer.lock().unwrap() = pulled(|changes| {
+        changes.tasks = vec![
+            Task {
+                id,
+                ..server_task(20, "Paint")
+            },
+            Task {
+                description_md: "blue ".repeat(20_000),
+                ..server_task(21, "Clean")
+            },
+        ];
+    });
+    let ear = Arc::new(Ear {
+        client: Arc::downgrade(&device.client),
+        heard: Mutex::default(),
+    });
+    let connections = || {
+        let heard = std::mem::take(&mut *ear.heard.lock().unwrap());
+        heard.iter().filter(|(change, _)| change.connection).count()
+    };
+    device.subscribe(ear.clone());
+    let limit = |pages: u32| {
+        let pragma = format!("PRAGMA max_page_count = {pages}");
+        device.store().db().execute_batch(&pragma).unwrap();
+    };
+    // SQLite takes the size of the file when that is more.
+    limit(1);
+    for news in [1, 0] {
+        let failed = device.sync().await;
+        assert!(matches!(failed, Err(Error::Storage { .. })), "{failed:?}");
+        assert!(device.is_broken());
+        assert!(!device.is_offline());
+        assert_eq!(connections(), news);
+        assert_eq!(device.titles(TaskQuery::default()), ["Paint"]);
+    }
+
+    limit(1_000_000);
+    device.sync().await.unwrap();
+    assert!(!device.is_broken());
+    assert_eq!(connections(), 1);
+    assert_eq!(device.titles(TaskQuery::default()), ["Paint", "Clean"]);
+    assert_eq!(device.pending_count(), Ok(0));
 }
 
 #[test]
@@ -1507,6 +1581,38 @@ fn task_queries() {
         }),
         "c"
     );
+}
+
+#[test]
+fn a_due_bound_sorts_by_due_date() {
+    let device = Device::new();
+    let project = device.add_project("House", None);
+    for (name, project_id, day) in [
+        ("a", Some(project), Some(2)),
+        ("b", None, Some(3)),
+        ("c", None, Some(1)),
+        ("d", None, None),
+    ] {
+        let task = NewTask {
+            project_id,
+            due_date: day.map(|day| date(2026, 3, day)),
+            ..new_task(name)
+        };
+        device.create_task(WORKSPACE, task).unwrap();
+    }
+    let found = |due_from, due_by| {
+        let query = TaskQuery {
+            due_from,
+            due_by,
+            ..TaskQuery::default()
+        };
+        device.titles(query).join("")
+    };
+    let (first, second) = (date(2026, 3, 1), date(2026, 3, 2));
+    assert_eq!(found(None, None), "bcda");
+    assert_eq!(found(Some(second), None), "ab");
+    assert_eq!(found(None, Some(second)), "ca");
+    assert_eq!(found(Some(first), Some(first)), "c");
 }
 
 /// Its timings show with `cargo nextest run --release -p dorure-core large --no-capture`.

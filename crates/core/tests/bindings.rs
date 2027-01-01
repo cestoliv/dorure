@@ -51,7 +51,7 @@ fn types(code: &str) -> Vec<&str> {
 }
 
 /// All that `Client` exports, except its constructor. Kotlin and Swift write the names the same way.
-const METHODS: [&str; 35] = [
+const METHODS: [&str; 38] = [
     "bots",
     "comments",
     "createComment",
@@ -69,6 +69,8 @@ const METHODS: [&str; 35] = [
     "editLabel",
     "editProject",
     "editTask",
+    "isBroken",
+    "isOffline",
     "labels",
     "links",
     "me",
@@ -79,6 +81,7 @@ const METHODS: [&str; 35] = [
     "rejections",
     "run",
     "search",
+    "signOut",
     "stop",
     "subscribe",
     "sync",
@@ -148,6 +151,9 @@ fn the_apps_get_the_names_they_use() {
             "Spot",
             "SearchHit",
             "Rejected",
+            "Session",
+            "InvitationLink",
+            "User",
             "TodoTask",
             "TaskLabel",
             "QuickAddContext",
@@ -173,6 +179,14 @@ fn the_apps_get_the_names_they_use() {
     for signature in [
         "public static func open(path: String, serverUrl: String, token: String)throws",
         "func run()async throws",
+        "func signOut()async throws",
+        "func isBroken() -> Bool",
+        "func isOffline() -> Bool",
+        "func parseInvitation(link: String)throws",
+        "func signIn(serverUrl: String, email: String, password: String, deviceName: String)async throws",
+        "func signUp(invitation: InvitationLink, displayName: String, password: String)async throws",
+        "func join(invitation: InvitationLink, email: String, password: String, deviceName: String)async throws",
+        "func forgotPassword(serverUrl: String, email: String)async throws",
         "func parseQuickAdd(input: String, context: QuickAddContext)throws",
         "func rebasePlain(plain: [Span], old: String, new: String)",
     ] {
@@ -181,6 +195,14 @@ fn the_apps_get_the_names_they_use() {
     for signature in [
         "fun open(path: kotlin.String, serverUrl: kotlin.String, token: kotlin.String)",
         "suspend fun run()",
+        "suspend fun signOut()",
+        "fun isBroken(): kotlin.Boolean",
+        "fun isOffline(): kotlin.Boolean",
+        "fun parseInvitation(link: kotlin.String)",
+        "suspend fun signIn(serverUrl: kotlin.String, email: kotlin.String, password: kotlin.String, deviceName: kotlin.String)",
+        "suspend fun signUp(invitation: InvitationLink, displayName: kotlin.String, password: kotlin.String)",
+        "suspend fun join(invitation: InvitationLink, email: kotlin.String, password: kotlin.String, deviceName: kotlin.String)",
+        "suspend fun forgotPassword(serverUrl: kotlin.String, email: kotlin.String)",
         "fun parseQuickAdd(input: kotlin.String, context: QuickAddContext)",
         "fun rebasePlain(plain: List<Span>, old: kotlin.String, new: kotlin.String)",
     ] {

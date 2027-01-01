@@ -30,13 +30,31 @@ targets:
         # Without a team, a Mac runs a build with an ad hoc signature.
         "CODE_SIGN_IDENTITY[sdk=macosx*]": "-"
         GENERATE_INFOPLIST_FILE: true
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Dorure connects to your server, which can be on your network.
         "INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphone*]": true
         "INFOPLIST_KEY_UISupportedInterfaceOrientations[sdk=iphone*]": UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         # An iPad app in a window must support all four.
         "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad[sdk=iphone*]": UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown
         TARGETED_DEVICE_FAMILY: "1,2"
+  DorureUITests:
+    type: bundle.ui-testing
+    platform: auto
+    supportedDestinations: [iOS, macOS]
+    sources: [DorureUITests]
+    dependencies:
+      - target: Dorure
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: fr.chevro.dorure.uitests
+        SWIFT_VERSION: 6.0
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: true
+        ARCHS: arm64
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "-"
+        GENERATE_INFOPLIST_FILE: true
 schemes:
   Dorure:
     build:
       targets:
         Dorure: all
+    test:
+      targets: [DorureUITests]

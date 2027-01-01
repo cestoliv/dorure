@@ -118,6 +118,12 @@ Gradle builds the Rust core for Kotlin by itself.
 - Some names differ in the apps, because the platforms use them: `Task` is `TodoTask`,
   `Label` is `TaskLabel`, the sync `Error` is `CoreError` (`CoreException` in Kotlin), the
   quick-add `Context` is `QuickAddContext`, and `parse` is `parseQuickAdd`.
+- An app gets its `Session` from `sign_in` or `join` in `crates/core/src/account.rs`, which also has
+  `sign_up`, `forgot_password` and `parse_invitation`. Never log a `Session` or an `InvitationLink`,
+  because Swift and Kotlin print the token in it.
+- `Client::is_offline` says that the last sync failed because of the network or the server, and
+  `Client::is_broken` because of the local store. `Change.connection` says that one of them changed.
+  An ended session is neither, and only an answer of the server itself ends one.
 - An id, a date and a time are strings in the apps. A malformed one is an error that the app
   can catch, but not a `CoreError`.
 - When you add a public function to `Client`, export it and add its name to
@@ -130,19 +136,34 @@ Gradle builds the Rust core for Kotlin by itself.
 ### Flows
 
 A flow is a test in `e2e/flows` that runs unchanged on iOS and Android, with Argent. It
-needs Node 24. Install the app on a running simulator or emulator, then:
+needs Node 24, and the server for UI tests, which makes its own database next to the one in
+`DATABASE_URL`:
+
+```sh
+DORURE_LISTEN=127.0.0.1:3000 cargo run -p dorure-server --example e2e
+```
+
+Install the app on a running simulator or emulator. For an emulator, also run
+`adb reverse tcp:3000 tcp:3000`. Then:
 
 ```sh
 npm ci
-npm run e2e -- --device <UDID or serial>
+npm run e2e -- --device <UDID or serial> --var SERVER=http://127.0.0.1:3000
 ```
 
-This runs every flow. A failed step leaves a screenshot in `target/e2e`, but Argent can miss
-it on Android. Always name the device, because Argent picks any running one without it, also
-a phone.
+`SERVER` has this value by default. This runs every flow. A failed step leaves a screenshot in
+`target/e2e`, but Argent can miss it on Android. Always name the device, because Argent picks
+any running one without it, also a phone.
 
 - Select by `id`, not by role. Argent gives some views a wrong role on iOS. The id is the
   `accessibilityIdentifier` in Swift and the `testTag` in Kotlin, with the same text.
+- A flow has no steps for one platform. Put what only one system shows, such as the sheet that
+  offers to save a password, under `when:`.
+- When a simulator starts without the accessibility settings of Argent, an iOS sheet that offers to
+  save a password makes every step fail with "com.apple.SafariViewService is the foreground app".
+  A flow that signs in starts the app again to drop the sheet, as `shell.yaml` does. To start a
+  simulator with the settings, use `npx --no-install argent run boot-device --udid <UDID>`. Add
+  `--force` when it already runs.
 - To run one flow, use `npx --no-install argent e2e run e2e/flows/<feature>.yaml --device <id>`.
   `argent e2e check <file>` finds mistakes without a device.
 - Use the Argent of the repo, not a global one. Each installation has its own tool server,
@@ -258,8 +279,8 @@ a phone.
 - The SQLite file holds the JSON of domain types. When such a type gets a new required
   field, add a migration in `crates/core/src/sync/store.rs`. Queued commands must stay
   readable.
-- `Client::sync` and `Client::run` need a tokio runtime with timers and network. The other
-  functions of `Client` need none.
+- `Client::sync`, `Client::run`, `Client::sign_out` and the async functions of `account` need a
+  tokio runtime with timers and network. The other functions of `Client` need none.
 - Each account has its own SQLite file. Workspaces, members and bots change online only.
 - Search uses Postgres full-text on the server and SQLite FTS5 on devices. `GET /v1/search`
   covers every workspace of the caller, also for a bot.

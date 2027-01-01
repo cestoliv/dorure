@@ -89,6 +89,17 @@ struct CoreTests {
     }
   }
 
+  @Test func signInWithoutAServerIsOffline() async {
+    await #expect {
+      try await signIn(
+        serverUrl: "http://127.0.0.1:1", email: "olive@example.com", password: "a",
+        deviceName: "Test")
+    } throws: { error in
+      guard case CoreError.Offline = error else { return false }
+      return true
+    }
+  }
+
   @Test func stopEndsRun() async {
     let (results, result) = AsyncStream.makeStream(of: Bool.self)
     // Not a task group: it would wait for `run`, which ignores a cancel, also after the deadline.

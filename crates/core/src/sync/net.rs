@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     error::Error as StdError,
     iter::successors,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -16,6 +16,7 @@ use reqwest::{
     redirect::Policy,
 };
 use rustls::{ClientConfig, RootCertStore, crypto::ring};
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     net::TcpStream,
     time::{Instant, sleep, timeout, timeout_at},
@@ -26,7 +27,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use super::{Client, Error, lock};
+use super::{Change, Client, Error, lock};
 
 /// The limits of a batch. The server takes 2 MB, but a slow network has to send it in `ANSWER`.
 const BATCH: usize = 100;
@@ -44,11 +45,12 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// The server, and the token of the account. It has no `Debug`, because of the token.
-pub(super) struct Net {
+/// The server, and the token of the account, or `None` before sign-in. It has no `Debug`, because
+/// of the token.
+pub(crate) struct Net {
     http: Mutex<reqwest::Client>,
     server: Url,
-    authorization: HeaderValue,
+    authorization: Option<HeaderValue>,
     tls: Arc<ClientConfig>,
 }
 
@@ -96,15 +98,32 @@ fn http(tls: &ClientConfig) -> Result<reqwest::Client, Error> {
         .map_err(|error| offline(&error))
 }
 
+pub(crate) fn server(url: &str) -> Result<Url, Error> {
+    let url = Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or_else(|| Error::refused("invalid", "the server needs an http or https URL"))?;
+    // A link to `https://known.example@other.example` would hide its host from a person.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::refused(
+            "invalid",
+            "the server URL cannot have a user name or a password",
+        ));
+    }
+    Ok(url)
+}
+
+fn bearer(token: &str) -> Result<HeaderValue, Error> {
+    let mut value = HeaderValue::try_from(format!("Bearer {token}"))
+        .map_err(|_| Error::refused("invalid", "this is not a token"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 impl Net {
-    pub fn new(server_url: &str, token: &str) -> Result<Self, Error> {
-        let server = Url::parse(server_url)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .ok_or_else(|| Error::refused("invalid", "the server needs an http or https URL"))?;
-        let mut authorization = HeaderValue::try_from(format!("Bearer {token}"))
-            .map_err(|_| Error::refused("invalid", "this is not a token"))?;
-        authorization.set_sensitive(true);
+    pub fn new(server_url: &str, token: Option<&str>) -> Result<Self, Error> {
+        let server = server(server_url)?;
+        let authorization = token.map(bearer).transpose()?;
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -139,11 +158,11 @@ impl Net {
         }
     }
 
-    /// The URL of a sync endpoint. The server can be under a path.
-    fn endpoint(&self, name: &str) -> Url {
+    /// The URL of an endpoint, from its path after `v1`. The server can be under a path.
+    fn endpoint(&self, segments: [&str; 2]) -> Url {
         let mut url = self.server.clone();
         if let Ok(mut path) = url.path_segments_mut() {
-            path.pop_if_empty().extend(["v1", "sync", name]);
+            path.pop_if_empty().push("v1").extend(segments);
         }
         url.set_query(None);
         url.set_fragment(None);
@@ -151,7 +170,7 @@ impl Net {
     }
 
     fn socket_url(&self) -> Url {
-        let mut url = self.endpoint("ws");
+        let mut url = self.endpoint(["sync", "ws"]);
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         // Both schemes have a host and the same default port, so it cannot fail.
         let _ = url.set_scheme(scheme);
@@ -160,22 +179,61 @@ impl Net {
 
     async fn send(
         &self,
-        request: RequestBuilder,
+        mut request: RequestBuilder,
     ) -> Result<(StatusCode, impl AsRef<[u8]> + use<>), Error> {
-        let request = request.header(AUTHORIZATION, self.authorization.clone());
+        if let Some(authorization) = &self.authorization {
+            request = request.header(AUTHORIZATION, authorization.clone());
+        }
         let response = request.send().await.map_err(lost)?;
         let status = response.status();
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(Error::Unauthorized);
+        let body = response.bytes().await.map_err(lost)?;
+        // Without a token, it is about the password.
+        if status == StatusCode::UNAUTHORIZED && self.authorization.is_some() {
+            // Something in front of the server can ask for a sign-in of its own.
+            let ended = refusal(&body).is_some_and(|refusal| refusal.code == "unauthorized");
+            return Err(if ended {
+                Error::Unauthorized
+            } else {
+                failure(status, &body)
+            });
         }
-        Ok((status, response.bytes().await.map_err(lost)?))
+        Ok((status, body))
+    }
+
+    /// Calls an endpoint of `auth`. An answer without a body is `()`.
+    pub async fn post<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        body: &impl Serialize,
+    ) -> Result<T, Error> {
+        let request = self
+            .http()
+            .post(self.endpoint(["auth", name]))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(body)?);
+        let (status, body) = self.send(request).await?;
+        let body = body.as_ref();
+        if status.is_success() {
+            let body = if body.is_empty() { b"null" } else { body };
+            return serde_json::from_slice(body).map_err(|error| unreadable(&error));
+        }
+        match refusal(body) {
+            Some(Rejection { code, message }) if status.is_client_error() => {
+                Err(Error::Refused { code, message })
+            }
+            _ => Err(failure(status, body)),
+        }
+    }
+
+    pub async fn sign_out(&self) -> Result<(), Error> {
+        self.post("sign-out", &()).await
     }
 
     /// The inner error says that the server does not take this batch, now or later.
     async fn push(&self, push: &Push) -> Result<Result<Pushed, Rejection>, Error> {
         let request = self
             .http()
-            .post(self.endpoint("push"))
+            .post(self.endpoint(["sync", "push"]))
             .header(CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(push)?);
         let (status, body) = self.send(request).await?;
@@ -199,7 +257,7 @@ impl Net {
     }
 
     async fn pull(&self, cursor: &str) -> Result<Pulled, Error> {
-        let mut url = self.endpoint("pull");
+        let mut url = self.endpoint(["sync", "pull"]);
         url.query_pairs_mut().append_pair("cursor", cursor);
         let (status, body) = self.send(self.http().get(url)).await?;
         if status != StatusCode::OK {
@@ -214,17 +272,15 @@ impl Net {
             .as_str()
             .into_client_request()
             .map_err(|error| offline(&error))?;
-        let headers = request.headers_mut();
-        headers.insert(AUTHORIZATION, self.authorization.clone());
+        if let Some(authorization) = &self.authorization {
+            let headers = request.headers_mut();
+            headers.insert(AUTHORIZATION, authorization.clone());
+        }
         let tls = Connector::Rustls(self.tls.clone());
         let connecting = connect_async_tls_with_config(request, None, false, Some(tls));
         match timeout(CONNECT, connecting).await {
             Ok(Ok((socket, _))) => Ok(socket),
-            Ok(Err(tungstenite::Error::Http(answer)))
-                if answer.status() == StatusCode::UNAUTHORIZED =>
-            {
-                Err(Error::Unauthorized)
-            }
+            // Also a 401, because its body can be incomplete. The next sync finds out who sent it.
             Ok(Err(error)) => Err(offline(&error)),
             Err(error) => Err(offline(&error)),
         }
@@ -253,7 +309,39 @@ impl Client {
     ///
     /// In Kotlin, the work runs on the dispatcher of the caller, so call it on `Dispatchers.IO`.
     pub async fn sync(&self) -> Result<(), Error> {
-        let _turn = self.turn.lock().await;
+        let turn = self.turn.lock().await;
+        let done = self.exchange().await;
+        let (offline, broken) = match &done {
+            Ok(()) => (false, false),
+            Err(Error::Unauthorized) => return done,
+            // The connection works, or nobody knows.
+            Err(Error::Storage { .. }) => (self.is_offline(), true),
+            Err(_) => (true, self.is_broken()),
+        };
+        // Still in the turn, so that an older result does not replace a newer one.
+        let before = (
+            self.offline.swap(offline, Ordering::Relaxed),
+            self.broken.swap(broken, Ordering::Relaxed),
+        );
+        let connection = before != (offline, broken);
+        drop(turn);
+        self.notify(&Change {
+            connection,
+            ..Change::default()
+        });
+        done
+    }
+
+    /// Revokes the token on the server. Call `stop` first. The store stays, with the changes that
+    /// the server does not have.
+    pub async fn sign_out(&self) -> Result<(), Error> {
+        self.net.sign_out().await
+    }
+}
+
+impl Client {
+    /// Only the holder of the turn calls it.
+    async fn exchange(&self) -> Result<(), Error> {
         self.push().await?;
         let cursor = self.store().cursor()?;
         let start = Instant::now();
@@ -265,9 +353,7 @@ impl Client {
         self.notify(&change);
         Ok(())
     }
-}
 
-impl Client {
     /// Only the holder of the turn settles, so the queue keeps its first operations meanwhile.
     async fn push(&self) -> Result<(), Error> {
         let client_id = self.store().client_id();
@@ -331,6 +417,18 @@ impl Client {
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl Client {
+    /// Whether the last sync failed because of the network or the server. It starts with `false`. An
+    /// ended token and a broken store leave it as it is.
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Relaxed)
+    }
+
+    /// Whether the last sync could not read or write the local store. It starts with `false`. Only a
+    /// sync that works clears it.
+    pub fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
+    }
+
     /// Ends every `run` that was called before, at once. Without one it does nothing: a later `run`
     /// starts as usual.
     pub fn stop(&self) {
@@ -419,8 +517,8 @@ mod tests {
                 "wss://a.test/x/y/v1/sync/ws",
             ),
         ] {
-            let net = Net::new(server, "dct_a").unwrap();
-            assert_eq!(net.endpoint("push").as_str(), push);
+            let net = Net::new(server, Some("dct_a")).unwrap();
+            assert_eq!(net.endpoint(["sync", "push"]).as_str(), push);
             assert_eq!(net.socket_url().as_str(), socket);
         }
     }
@@ -432,7 +530,7 @@ mod tests {
             ("ftp://a.test", "dct_a"),
             ("http://a.test", "dct_a\n"),
         ] {
-            let Err(error) = Net::new(server, token) else {
+            let Err(error) = Net::new(server, Some(token)) else {
                 panic!("{server} {token:?}");
             };
             assert!(matches!(error, Error::Refused { .. }));

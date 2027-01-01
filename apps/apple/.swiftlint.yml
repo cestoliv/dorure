@@ -1,6 +1,7 @@
 included:
   - Dorure
   - DorureKit
+  - DorureUITests
 excluded:
   - DorureKit/.build
   - DorureKit/Sources/DorureCore

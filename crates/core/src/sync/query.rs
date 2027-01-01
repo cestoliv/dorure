@@ -29,6 +29,8 @@ pub struct TaskQuery {
     pub statuses: Vec<Status>,
     pub assignee_id: Option<Uuid>,
     pub delegate_id: Option<Uuid>,
+    /// Due on this day or later. With a bound on the due date, the earliest comes first.
+    pub due_from: Option<Date>,
     /// Due on this day or before.
     pub due_by: Option<Date>,
 }
@@ -239,16 +241,28 @@ impl Client {
         if query.inbox {
             sql += " AND project_id IS NULL";
         }
-        if let Some(date) = query.due_by {
-            sql += " AND due_date <= ?";
-            values.push(date.to_string());
+        let mut order = "";
+        for (condition, date) in [
+            (" AND due_date >= ?", query.due_from),
+            (" AND due_date <= ?", query.due_by),
+        ] {
+            if let Some(date) = date {
+                sql += condition;
+                values.push(date.to_string());
+                order = "due_date, ";
+            }
         }
         if !query.statuses.is_empty() {
             let marks = vec!["?"; query.statuses.len()].join(", ");
             sql += &[" AND status IN (", &marks, ")"].concat();
             values.extend(query.statuses.iter().map(|status| status.as_str().into()));
         }
-        sql += " ORDER BY project_id, parent_id, view ->> 'position', id";
+        sql += &[
+            " ORDER BY ",
+            order,
+            "project_id, parent_id, view ->> 'position', id",
+        ]
+        .concat();
         let store = self.store();
         let tasks = list(store.db(), &sql, params_from_iter(values))?;
         views(store.db(), tasks)
