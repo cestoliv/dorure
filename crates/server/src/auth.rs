@@ -222,6 +222,22 @@ impl FromRequestParts<AppState> for Session {
     }
 }
 
+/// A bot, in its workspace. For the routes that have no workspace in their path.
+pub struct Robot(pub Scope);
+
+impl FromRequestParts<AppState> for Robot {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Error> {
+        let caller = Caller::from_request_parts(parts, state).await?;
+        if let Caller::User(..) = caller {
+            return Err(Error::forbidden());
+        }
+        let scope = scopes(&state.pool, &caller).await?.pop();
+        scope.map(Self).ok_or_else(Error::not_found)
+    }
+}
+
 /// Proof that the caller is a member of the live workspace in the path. Routes learn a workspace
 /// id only from here. It is not an extractor, so each route has to name its level: `Anyone`,
 /// `Person`, `Admin` or `Owner`.

@@ -2,9 +2,9 @@
 //! server, so that a refusal comes at once and not after a sync.
 
 use dorure_domain::{
-    Command, Comment, CommentPatch, EntityKind, Label, LabelPatch, LinkKind, Member, NewComment,
-    NewLabel, NewLink, NewProject, NewTask, Operation, Project, ProjectPatch, Status, Task,
-    TaskLink, TaskPatch, check_close, check_transition, follow_up_starts, place,
+    Bot, Command, Comment, CommentPatch, EntityKind, Label, LabelPatch, LinkKind, Member,
+    NewComment, NewLabel, NewLink, NewProject, NewTask, Operation, Project, ProjectPatch, Status,
+    Task, TaskLink, TaskPatch, check_close, check_transition, follow_up_starts, place,
 };
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Params};
@@ -387,8 +387,17 @@ impl Write<'_> {
                 Err(error) => return Err(error),
             }
         }
-        if let Some(bot) = task.delegate_id {
-            self.check_reference(scope, EntityKind::Bot, bot, "the delegate is not a bot")?;
+        // A closed task can stay with a deleted bot.
+        if let Some(bot) = task.delegate_id
+            && before.and_then(|before| before.delegate_id) != Some(bot)
+        {
+            match find::<Bot>(self, EntityKind::Bot, bot, Some(scope.workspace_id)) {
+                Ok(bot) if bot.deactivated_at.is_none() => {}
+                Ok(_) | Err(Error::NotFound) => {
+                    return Err(unknown("the delegate is not a bot of the workspace"));
+                }
+                Err(error) => return Err(error),
+            }
         }
         if let Some(other) = other_task(task)
             && before.and_then(other_task) != Some(other)

@@ -16,6 +16,7 @@ use crate::{
     AppState,
     auth::{Scope, find_scope},
     error::Error,
+    routes::runs,
 };
 
 /// The id and `deleted_at` of a soft-deleted row, from `jsonb_build_array`.
@@ -25,7 +26,10 @@ pub type Deleted = Json<(Uuid, Timestamp)>;
 pub struct Write {
     tx: Transaction<'static, Postgres>,
     workspace_id: Uuid,
-    actor_id: Uuid,
+    /// `None` when the server itself makes the change.
+    actor_id: Option<Uuid>,
+    /// The time of this write. The worker gives its own, so that a test can move it.
+    pub(crate) now: Timestamp,
     /// When a device made the change, or `None` for a request that makes it now.
     pub(crate) clock: Option<Hlc>,
     commits: broadcast::Sender<()>,
@@ -74,6 +78,20 @@ impl Write {
         Ok(Self::locked(state, tx, scope.workspace_id, scope.actor_id))
     }
 
+    /// For a change that the server itself makes.
+    pub(crate) async fn system(
+        state: &AppState,
+        workspace_id: Uuid,
+        now: Timestamp,
+    ) -> Result<Self, Error> {
+        let tx = lock(state, workspace_id).await?;
+        Ok(Self {
+            actor_id: None,
+            now,
+            ..Self::locked(state, tx, workspace_id, Uuid::nil())
+        })
+    }
+
     /// For a route without a workspace in its path. Not found when the user is not in it.
     pub async fn for_user(
         state: &AppState,
@@ -96,7 +114,8 @@ impl Write {
         Self {
             tx,
             workspace_id,
-            actor_id,
+            actor_id: Some(actor_id),
+            now: Timestamp::now(),
             clock: None,
             commits: state.commits.clone(),
         }
@@ -245,7 +264,10 @@ impl Write {
         self.tx
     }
 
-    pub async fn commit(self) -> Result<(), Error> {
+    /// Every change of a task passes here, so this is where its runs follow.
+    pub async fn commit(mut self) -> Result<(), Error> {
+        let workspace_id = self.workspace_id;
+        runs::settle(&mut self, workspace_id).await?;
         self.tx.commit().await?;
         // It fails when no socket is open.
         let _ = self.commits.send(());

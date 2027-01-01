@@ -92,7 +92,10 @@ To use the shared dev bucket in place of the local Garage, load the S3 variables
 load it before the tests, because they need the local Garage.
 
 It migrates the database and listens on `DORURE_LISTEN`, by default
-`127.0.0.1:3000`. The OpenAPI document is at `/v1/openapi.json`. A remote mail
+`127.0.0.1:3000`. The OpenAPI document is at `/v1/openapi.json`. Webhooks to private and
+loopback addresses fail unless `DORURE_WEBHOOK_PRIVATE` is `true`. Set it only when you
+trust every owner and admin of a workspace, because they can then reach the network of
+the server. A remote mail
 server needs `smtps://` or `?tls=required` in `DORURE_SMTP_URL`, because plain
 `smtp://` sends the password unencrypted. `DORURE_S3_ENDPOINT` is the URL at which
 the clients reach S3. `DORURE_S3_REGION` is `garage` by default.
@@ -199,7 +202,7 @@ any running one without it, also a phone.
   file stays with it when an edit removes the reference.
 - A file goes out of reach with its task, but not with its comment. Its bytes stay in
   S3.
-- Devices hold no attachments, and a pull does not name them.
+- Devices hold no attachments and no runs, and a pull does not name them.
 
 ### Statuses
 
@@ -230,17 +233,41 @@ any running one without it, also a phone.
 
 ### Bots
 
-- A bot belongs to one workspace. It has a name, an avatar, a webhook URL and
-  tokens.
+- A bot belongs to one workspace. It has a name, an avatar (an icon or emoji, and a
+  colour, as for a project), a webhook URL and tokens.
 - Delivery uses signed webhooks (Standard Webhooks) and a pull inbox.
-- A bot acknowledges within 5 minutes. It runs 3 concurrent tasks by default, and
-  the queue is visible. Retries last about 45 minutes. Then the task goes to
-  Error and the user gets a push.
-- The payload is versioned and carries the full context.
+- A bot acknowledges within 5 minutes, from 1 to 60 for each bot. It runs 3 concurrent
+  tasks by default, from 1 to 10, and the queue is visible. Retries last about 45
+  minutes, with 7 attempts. Then the task goes to Error and the user gets a push.
+- A run is one try of a bot at a task. `Write::commit` calls `runs::settle`, so every
+  write makes the runs follow the tasks. A task that a bot can start always has one
+  open run. A retry is a new run.
+- A run takes a slot when it goes out or when the bot claims it. It keeps the slot until
+  it ends, also while it waits for a person. After the acknowledgement there is no
+  deadline.
+- The next comment of a person answers a question. The bot gets the same run again, as
+  `task.answered`, with a new deadline. An acknowledgement
+  counts only when the bot can have the answer: an attempt is on its way, or got no reply.
+  Before that, it is for an older message. A comment that a device wrote before
+  the question is no answer.
+- `worker::tick` does all that needs no request. It takes the time as an argument, so a
+  test moves the clock. It must not commit when nothing is due, because each commit
+  wakes it.
+- Every member and bot can read the webhook URL, so it must hold no secret.
+- The database holds the signing secret in plain text, because the server signs with it.
+  After a rotation, both secrets sign for 24 hours.
+- The server keeps each webhook with its attempts for 30 days. Its id is the `webhook-id`,
+  the same for each attempt.
+- A deleted bot stays in the list, with `deactivated_at`. Its open tasks lose their
+  delegate.
+- The payload is versioned and carries the full context. A new field keeps the version.
 - A bot can comment, set In progress or Error, create subtasks and follow-ups,
   close with a reason, and ask a question ("waiting for you").
-- For now, a bot token can only read the workspace, comment, edit its own comments and
-  attach files.
+- A bot changes only the tasks it is the delegate of or made. There it can set In
+  progress or Error, close, and add subtasks and follow-ups. By default, their assignee is
+  the one of the task they come from. A bot sets a delegated task In progress only
+  when it has the open run. Anywhere in its workspace, a bot can read, comment, edit its
+  own comments and attach files.
 - Admins and owners manage bots and their tokens. Removing an admin does not revoke
   the bot tokens they made. The token list names who made each one.
 - A bot cannot delete or change settings. An agent can still use the

@@ -1,11 +1,10 @@
 //! What closing, correcting and reopening a task do to other rows.
 
 use dorure_domain::{CloseReason, LinkKind, Status, follow_up_starts};
-use serde_json::json;
 use sqlx::types::Json as Row;
 use uuid::Uuid;
 
-use super::links;
+use super::{links, tasks};
 use crate::{auth::Scope, db::Write, error::Error};
 
 pub fn other_task(reason: Option<&CloseReason>) -> Option<Uuid> {
@@ -58,20 +57,7 @@ pub async fn start_follow_ups(write: &mut Write, scope: &Scope, task: Uuid) -> R
         if !follow_up_starts(status, &predecessors) {
             continue;
         }
-        sqlx::query(
-            "UPDATE tasks SET status = $3, updated_at = statement_timestamp()
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(scope.workspace_id)
-        .bind(id)
-        .bind(Status::Todo.as_str())
-        .execute(write.conn())
-        .await?;
-        let before = json!({"status": status});
-        let after = json!({"status": Status::Todo});
-        write
-            .event("task", id, "updated", Some(&before), Some(&after))
-            .await?;
+        tasks::set_status(write, scope, id, status, Status::Todo).await?;
     }
     Ok(())
 }

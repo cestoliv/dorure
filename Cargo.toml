@@ -13,12 +13,14 @@ publish = false
 argon2 = "0.6.0"
 aws-sdk-s3 = { version = "1.168.0", default-features = false, features = ["rt-tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "macros", "query", "tokio", "ws"] }
+base64 = "0.23.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.4"
+hmac = "0.13.0"
 jiff = { version = "1.1.1", default-features = false, features = ["serde", "std"] }
 kurbo = "0.13.2"
 lettre = { version = "0.11.27", default-features = false, features = ["builder", "ring", "smtp-transport", "tokio1", "tokio1-rustls", "webpki-roots"] }
-# Its TLS is the one that `dorure-core` gives it.
+# Its TLS is the one that each crate gives it.
 reqwest = { version = "0.13.6", default-features = false, features = ["rustls-no-provider"] }
 # sqlx names a SQLite below that of 0.44, even without its feature, and a build links only one.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }

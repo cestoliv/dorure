@@ -66,6 +66,18 @@ INSERT INTO invitations (id, email, workspace_id, role, is_admin, mailed, secret
 INSERT INTO email_links (secret_hash, kind, user_id, expires_at) VALUES ('a', 'verify', id('user'), now());
 INSERT INTO device_grants (device_hash, user_code, user_id, last_polled_at, expires_at) VALUES
     ('a', 'WDJBMJHT', id('user'), now(), now());
+UPDATE bots SET icon = 'robot', color = 'cobalt', webhook_url = 'https://example.com',
+    previous_secret = webhook_secret, secret_rotated_at = now() WHERE actor_id = id('a-bot');
+INSERT INTO bot_runs (
+    id, workspace_id, task_id, bot_id, state, error, question_comment_id, choices, answer_comment_id,
+    dispatched_at, delivered_at, ack_by, acknowledged_at, started_at, ended_at
+) VALUES
+    (id('a-run'), id('a'), id('a-task'), id('a-bot'), 'error', 'It failed', id('a-comment'), '{Yes,No}', id('a-comment'),
+    now(), now(), NULL, now(), now(), now()),
+    (id('a-open-run'), id('a'), id('a-task'), id('a-bot'), 'delivered', NULL, NULL, '{}', NULL,
+    now(), now(), now(), NULL, NULL, NULL);
+INSERT INTO webhook_deliveries (id, workspace_id, bot_id, run_id, event, status, attempts, next_attempt_at, body) VALUES
+    (id('a-delivery'), id('a'), id('a-bot'), id('a-run'), 'task.ready', 'pending', '[]', now(), '{}');
 ";
 
 async fn accept(pool: &PgPool, sql: &'static str) {
@@ -111,8 +123,9 @@ async fn cross_workspace_references_are_refused(pool: PgPool) {
         ("INSERT INTO label_projects VALUES (id('a'), id('b-label'), id('a-project'))", "label_projects_label_fkey"),
         ("UPDATE task_links SET target_task_id = id('b-task')", "task_links_target_fkey"),
         ("UPDATE task_links SET source_task_id = id('b-task')", "task_links_source_fkey"),
-        // Without its file, whose key would refuse the change first.
-        ("WITH untied AS (UPDATE attachments SET comment_id = NULL)
+        // Without its file and its run, whose keys would refuse the change first.
+        ("WITH untied AS (UPDATE attachments SET comment_id = NULL),
+            unasked AS (UPDATE bot_runs SET question_comment_id = NULL, answer_comment_id = NULL)
           UPDATE comments SET task_id = id('b-task')", "comments_task_fkey"),
         ("UPDATE comments SET author_id = id('b-user')", "comments_author_fkey"),
         ("UPDATE attachments SET task_id = id('b-task'), comment_id = NULL", "attachments_task_fkey"),
@@ -120,6 +133,13 @@ async fn cross_workspace_references_are_refused(pool: PgPool) {
         ("UPDATE attachments SET uploaded_by = id('b-user')", "attachments_uploaded_by_fkey"),
         ("UPDATE events SET actor_id = id('b-user')", "events_actor_fkey"),
         ("UPDATE bots SET workspace_id = id('a') WHERE actor_id = id('b-bot')", "bots_actor_fkey"),
+        ("UPDATE bot_runs SET task_id = id('b-task'), question_comment_id = NULL, answer_comment_id = NULL
+          WHERE id = id('a-run')", "bot_runs_task_fkey"),
+        ("UPDATE bot_runs SET bot_id = id('b-bot')", "bot_runs_bot_fkey"),
+        ("UPDATE bot_runs SET question_comment_id = id('nothing')", "bot_runs_question_fkey"),
+        ("UPDATE bot_runs SET answer_comment_id = id('nothing')", "bot_runs_answer_fkey"),
+        ("UPDATE webhook_deliveries SET bot_id = id('b-bot')", "webhook_deliveries_bot_fkey"),
+        ("UPDATE webhook_deliveries SET run_id = id('nothing')", "webhook_deliveries_run_fkey"),
         ("UPDATE tokens SET bot_id = id('b-bot') WHERE id = id('bot-token')", "tokens_bot_fkey"),
         // A workspace or a user that does not exist.
         ("UPDATE tokens SET user_id = id('nothing') WHERE id = id('user-token')", "tokens_user_fkey"),
@@ -349,6 +369,18 @@ async fn malformed_values_are_refused(pool: PgPool) {
         ("UPDATE invitations SET email = repeat('x', 255) WHERE id = id('invitation')", "invitations_email_length"),
         ("UPDATE invitations SET role = 'x' WHERE id = id('a-invitation')", "invitations_role_known"),
         ("UPDATE email_links SET kind = 'x'", "email_links_kind_known"),
+        ("UPDATE bots SET webhook_url = repeat('x', 2049)", "bots_webhook_url_length"),
+        ("UPDATE bots SET ack_timeout_minutes = 0", "bots_ack_timeout_range"),
+        ("UPDATE bots SET ack_timeout_minutes = 61", "bots_ack_timeout_range"),
+        ("UPDATE bots SET max_concurrent_runs = 0", "bots_max_concurrent_runs_range"),
+        ("UPDATE bots SET max_concurrent_runs = 11", "bots_max_concurrent_runs_range"),
+        ("UPDATE bot_runs SET state = 'x', ended_at = NULL WHERE id = id('a-run')", "bot_runs_state_known"),
+        ("UPDATE bot_runs SET choices = '{a,b,c,d}'", "bot_runs_choices_count"),
+        ("UPDATE bot_runs SET ended_at = NULL WHERE id = id('a-run')", "bot_runs_ended_matches_state"),
+        ("UPDATE bot_runs SET ack_by = NULL WHERE id = id('a-open-run')", "bot_runs_delivered_has_deadline"),
+        ("UPDATE bot_runs SET dispatched_at = NULL WHERE id = id('a-open-run')", "bot_runs_queued_is_pending"),
+        ("UPDATE webhook_deliveries SET status = 'x', next_attempt_at = NULL", "webhook_deliveries_status_known"),
+        ("UPDATE webhook_deliveries SET status = 'failed'", "webhook_deliveries_pending_has_next"),
     ]).await;
 }
 
@@ -397,6 +429,9 @@ async fn doubles_are_refused_among_live_rows(pool: PgPool) {
           VALUES (id('a'), id('a-subtask'), id('a-task'), 'superseded_by')", "task_links_key"),
         ("INSERT INTO events (workspace_id, seq, entity_type, entity_id, kind, payload)
           VALUES (id('a'), 1, 'task', id('a-task'), 'task.updated', '{}')", "events_pkey"),
+        ("INSERT INTO bot_runs (workspace_id, task_id, bot_id) VALUES (id('a'), id('a-task'), id('a-bot'))", "bot_runs_open_key"),
+        ("INSERT INTO webhook_deliveries (workspace_id, bot_id, run_id, event, status, next_attempt_at)
+          VALUES (id('a'), id('a-bot'), id('a-run'), 'task.ready', 'pending', now())", "webhook_deliveries_pending_key"),
     ]).await;
 
     accept(
@@ -443,6 +478,7 @@ async fn ids_are_uuid_v7(pool: PgPool) {
     let expected = [
         "actors",
         "attachments",
+        "bot_runs",
         "comments",
         "events",
         "invitations",
@@ -452,6 +488,7 @@ async fn ids_are_uuid_v7(pool: PgPool) {
         "tasks",
         "tokens",
         "users",
+        "webhook_deliveries",
         "workspaces",
     ]
     .map(|table| (table.to_owned(), Some("uuidv7()".to_owned())));

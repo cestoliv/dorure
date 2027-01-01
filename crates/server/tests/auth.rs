@@ -213,13 +213,20 @@ async fn roles_and_bots_on_every_route(pool: PgPool) {
     let private = [
         format!("{workspace}/invitations"),
         format!("{workspace}/bots/{NO_ID}/tokens"),
+        format!("{workspace}/bots/{NO_ID}/secret"),
+        format!("{workspace}/bots/{NO_ID}/deliveries"),
     ];
+    // tests/runs.rs has the limits of a bot on tasks.
+    let tasks = format!("{workspace}/tasks");
+    let task_path = format!("{tasks}/{NO_ID}");
+    let follow_ups = format!("{task_path}/follow-ups");
     for (method, path) in workspace_routes(&app, &workspace).await {
         check(&method, &path, None, 401, "unauthorized").await;
         check(&method, &path, Some(&stranger), 404, "not_found").await;
         let bot_may = (method == "GET" && !private.contains(&path))
-            || (method == "POST" && [&comments, &attachments].contains(&&path))
-            || (method == "PATCH" && path == comment);
+            || (method == "POST"
+                && [&comments, &attachments, &tasks, &follow_ups].contains(&&path))
+            || (method == "PATCH" && [&comment, &task_path].contains(&&path));
         if bot_may {
             let (status, _) = app.send(&method, &path, Some(&bot), None).await;
             assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}");

@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use jiff::{Timestamp, civil::Date};
 use uuid::Uuid;
 
-use crate::{CloseKind, CloseReason, Status, Task, TaskPatch};
+use crate::{CloseKind, CloseReason, Run, RunState, Status, Task, TaskPatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuleError {
@@ -142,6 +142,25 @@ pub fn bot_eligible(
         && status == Status::Todo
         && started
         && predecessors.iter().all(|status| status.is_closed())
+}
+
+/// Where an open run goes after its task changed. `status` is `None` when the task is deleted or has
+/// another delegate, and `eligible` is the answer of `bot_eligible`.
+pub fn run_follows(run: &Run, status: Option<Status>, eligible: bool) -> RunState {
+    let acknowledged = run.acknowledged_at.is_some();
+    match status {
+        None | Some(Status::Draft) => RunState::Cancelled,
+        Some(Status::Done | Status::Cancelled) => RunState::Done,
+        Some(Status::Error) => RunState::Error,
+        // A person starts the task over, so another run follows.
+        Some(Status::Todo) if run.started_at.is_some() => RunState::Cancelled,
+        // The bot has not taken it yet, so a person can still hold it back or start it themselves.
+        Some(Status::Todo | Status::InProgress) if !acknowledged && !eligible => {
+            RunState::Cancelled
+        }
+        Some(Status::InProgress) if run.state == RunState::Acknowledged => RunState::Active,
+        Some(Status::Todo | Status::InProgress) => run.state,
+    }
 }
 
 /// Whether a follow-up moves to Todo when one of its predecessors closes.
@@ -310,6 +329,69 @@ mod tests {
 
         assert!(eligible(bot, Todo, None, None, &[Done, Cancelled]));
         assert!(!eligible(bot, Todo, None, None, &[Done, InProgress]));
+    }
+
+    #[test]
+    fn runs_follow_their_task() {
+        use RunState::{Acknowledged, Active, AwaitingInput, Delivered, Pending};
+        let run = |state, acknowledged, started| {
+            let time = |set: bool| set.then_some(Timestamp::UNIX_EPOCH);
+            Run {
+                id: id(1),
+                workspace_id: id(2),
+                task_id: id(3),
+                bot_id: id(4),
+                state,
+                error: None,
+                question_comment_id: None,
+                choices: Vec::new(),
+                answer_comment_id: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                dispatched_at: None,
+                delivered_at: None,
+                ack_by: None,
+                acknowledged_at: time(acknowledged),
+                started_at: time(started),
+                ended_at: None,
+            }
+        };
+        let fresh = [run(Pending, false, false), run(Delivered, false, false)];
+        let acknowledged = run(Acknowledged, true, false);
+        let started = [
+            run(Active, true, true),
+            run(AwaitingInput, true, true),
+            // After an answer.
+            run(Pending, true, true),
+            run(Delivered, true, true),
+        ];
+        for run in fresh.iter().chain([&acknowledged]).chain(&started) {
+            for (status, state) in [
+                (None, RunState::Cancelled),
+                (Some(Draft), RunState::Cancelled),
+                (Some(Done), RunState::Done),
+                (Some(Cancelled), RunState::Done),
+                (Some(Error), RunState::Error),
+            ] {
+                assert_eq!(run_follows(run, status, false), state, "{run:?} {status:?}");
+            }
+        }
+        for run in &fresh {
+            assert_eq!(run_follows(run, Some(Todo), true), run.state);
+            assert_eq!(run_follows(run, Some(Todo), false), RunState::Cancelled);
+            let taken = run_follows(run, Some(InProgress), false);
+            assert_eq!(taken, RunState::Cancelled);
+        }
+        for eligible in [true, false] {
+            assert_eq!(
+                run_follows(&acknowledged, Some(Todo), eligible),
+                Acknowledged
+            );
+        }
+        assert_eq!(run_follows(&acknowledged, Some(InProgress), false), Active);
+        for run in &started {
+            assert_eq!(run_follows(run, Some(InProgress), false), run.state);
+            assert_eq!(run_follows(run, Some(Todo), true), RunState::Cancelled);
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use super::{Change, Error, Item};
 /// The rows and the queue hold the JSON of domain types. When such a type gets a new required field,
 /// a migration has to rewrite the rows, or clear them and the cursor so that the next pull gives
 /// them again. The queue has no other copy, so its commands must stay readable.
-const MIGRATIONS: [&str; 1] = [include_str!("schema.sql")];
+const MIGRATIONS: [&str; 2] = [include_str!("schema.sql"), include_str!("0002_bots.sql")];
 
 /// The most bytes of a command. The server takes a request of 2 MB, and one that it can never take
 /// would keep the queue waiting.

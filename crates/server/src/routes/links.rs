@@ -155,6 +155,26 @@ pub(super) async fn rows(
     .await?)
 }
 
+/// The live links from and to a task, oldest first.
+pub(super) async fn of_task(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    task_id: Uuid,
+) -> Result<Vec<Row<TaskLink>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(r) FROM (SELECT ",
+        columns!(),
+        " FROM task_links
+          WHERE workspace_id = $1 AND $2 IN (source_task_id, target_task_id) AND ",
+        live!(),
+        ") r ORDER BY r.id"
+    ))
+    .bind(scope.workspace_id)
+    .bind(task_id)
+    .fetch_all(db)
+    .await?)
+}
+
 /// The links from and to the task, oldest first. Links with a deleted task are left out.
 #[utoipa::path(get, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}/links",
     params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
@@ -167,19 +187,7 @@ pub async fn list_links(
 ) -> Result<Json<Vec<Row<TaskLink>>>, Error> {
     let mut db = state.pool.acquire().await?;
     tasks::find(&mut db, &scope, task_id).await?;
-    let links = sqlx::query_scalar(concat!(
-        "SELECT to_jsonb(r) FROM (SELECT ",
-        columns!(),
-        " FROM task_links
-          WHERE workspace_id = $1 AND $2 IN (source_task_id, target_task_id) AND ",
-        live!(),
-        ") r ORDER BY r.id"
-    ))
-    .bind(scope.workspace_id)
-    .bind(task_id)
-    .fetch_all(&mut *db)
-    .await?;
-    Ok(Json(links))
+    Ok(Json(of_task(&mut *db, &scope, task_id).await?))
 }
 
 /// `None` when the link exists already.

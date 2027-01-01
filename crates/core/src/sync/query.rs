@@ -190,6 +190,7 @@ impl Client {
         of_workspace(self.store().db(), EntityKind::Member, workspace_id, "id")
     }
 
+    /// The bots of a workspace, also the deleted ones.
     pub fn bots(&self, workspace_id: Uuid) -> Result<Vec<Bot>, Error> {
         of_workspace(self.store().db(), EntityKind::Bot, workspace_id, "id")
     }

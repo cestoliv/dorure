@@ -514,7 +514,9 @@ async fn a_member_editing_bots_gets_403(pool: PgPool) {
         let bot = ok(app.call("POST", &bots, email, new).await, 201);
         let expected = json!({
             "id": bot["id"], "workspace_id": home.rsplit('/').next(), "name": "Helper",
-            "created_at": bot["created_at"], "updated_at": bot["updated_at"],
+            "icon": null, "color": null, "webhook_url": null, "ack_timeout_minutes": 5,
+            "max_concurrent_runs": 3, "created_at": bot["created_at"],
+            "updated_at": bot["updated_at"], "deactivated_at": null,
         });
         assert_eq!(bot, expected);
         let (kind, entity, payload) = last_event(&app, &home).await;
@@ -537,8 +539,24 @@ async fn a_member_editing_bots_gets_403(pool: PgPool) {
         assert_eq!(app.events(&home).await, events);
         let listed = get(&app, &bots).await;
         assert_eq!(listed.as_array().unwrap().last(), Some(&renamed));
-        for name in [json!(null), json!(" "), json!("x".repeat(256))] {
-            let body = Some(json!({"name": name}));
+        for (field, value) in [
+            ("name", json!(null)),
+            ("name", json!(" ")),
+            ("name", json!("x".repeat(256))),
+            ("ack_timeout_minutes", json!(0)),
+            ("ack_timeout_minutes", json!(61)),
+            ("max_concurrent_runs", json!(0)),
+            ("max_concurrent_runs", json!(11)),
+            ("webhook_url", json!("ftp://example.com")),
+            ("webhook_url", json!("https://user:pass@example.com")),
+            (
+                "webhook_url",
+                json!(format!("https://x.test/{}", "x".repeat(2048))),
+            ),
+        ] {
+            let mut body = json!({"name": "Scout"});
+            body[field] = value;
+            let body = Some(body);
             for (method, path) in [("POST", &bots), ("PATCH", &one)] {
                 let answer = app.call(method, path, email, body.clone()).await;
                 refused(answer, 422, "invalid");

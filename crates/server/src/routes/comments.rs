@@ -7,7 +7,7 @@ use sqlx::{PgExecutor, types::Json as Row};
 use uuid::Uuid;
 
 use super::{
-    attachments,
+    attachments, runs,
     tasks::{self, TaskPath},
 };
 use crate::{
@@ -65,6 +65,24 @@ pub(super) async fn rows(
     .await?)
 }
 
+/// The live comments of a task, oldest first.
+pub(super) async fn of_task(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    task_id: Uuid,
+) -> Result<Vec<Row<Comment>>, Error> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(r) FROM (SELECT ",
+        columns!(),
+        " FROM comments WHERE workspace_id = $1 AND task_id = $2 AND deleted_at IS NULL) r
+         ORDER BY r.id"
+    ))
+    .bind(scope.workspace_id)
+    .bind(task_id)
+    .fetch_all(db)
+    .await?)
+}
+
 /// The comments of a task, oldest first.
 #[utoipa::path(get, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}/comments",
     params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),
@@ -77,17 +95,7 @@ pub async fn list_comments(
 ) -> Result<Json<Vec<Row<Comment>>>, Error> {
     let mut db = state.pool.acquire().await?;
     tasks::find(&mut db, &scope, task_id).await?;
-    let comments = sqlx::query_scalar(concat!(
-        "SELECT to_jsonb(r) FROM (SELECT ",
-        columns!(),
-        " FROM comments WHERE workspace_id = $1 AND task_id = $2 AND deleted_at IS NULL) r
-         ORDER BY r.id"
-    ))
-    .bind(scope.workspace_id)
-    .bind(task_id)
-    .fetch_all(&mut *db)
-    .await?;
-    Ok(Json(comments))
+    Ok(Json(of_task(&mut *db, &scope, task_id).await?))
 }
 
 pub(super) async fn create(
@@ -122,6 +130,9 @@ pub(super) async fn create(
         )
         .await?;
     attachments::tie(write, scope, &comment).await?;
+    if scope.user_id.is_some() {
+        runs::answered(write, scope, &comment).await?;
+    }
     Ok(comment)
 }
 
