@@ -1,0 +1,11 @@
+included:
+  - Dorure
+  - DorureKit
+excluded:
+  - DorureKit/.build
+  - DorureKit/Sources/DorureCore
+  - DorureKit/Sources/DorureDesign/Generated
+# swift-format decides these.
+disabled_rules:
+  - opening_brace
+  - trailing_comma

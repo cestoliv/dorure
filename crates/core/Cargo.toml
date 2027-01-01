@@ -10,6 +10,24 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The bindings for Swift and Kotlin.
+uniffi = ["dep:uniffi", "dorure-domain/uniffi"]
+# The programs that write the bindings. The library of an app does without them.
+bindgen = ["uniffi", "uniffi/cargo-metadata", "uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[[bin]]
+name = "uniffi-bindgen-swift"
+required-features = ["bindgen"]
+
+[[test]]
+name = "bindings"
+required-features = ["bindgen"]
+
 [dependencies]
 dorure-domain = { path = "../domain" }
 futures-util.workspace = true
@@ -23,6 +41,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 unicode-normalization = "0.1.26"
+uniffi = { workspace = true, features = ["tokio"], optional = true }
 uuid = { workspace = true, features = ["v7"] }
 webpki-roots.workspace = true
 

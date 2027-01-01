@@ -1,0 +1,42 @@
+# `xcodegen` makes Dorure.xcodeproj from this file.
+name: Dorure
+options:
+  bundleIdPrefix: fr.chevro
+  # Keep them equal to build-core.sh and DorureKit/Package.swift.
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+packages:
+  DorureKit:
+    path: DorureKit
+targets:
+  Dorure:
+    type: application
+    platform: auto
+    supportedDestinations: [iOS, macOS]
+    sources: [Dorure]
+    dependencies:
+      - package: DorureKit
+        products: [DorureCore, DorureDesign]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: fr.chevro.dorure
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: 6.0
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: true
+        # The xcframework has no Intel slice.
+        ARCHS: arm64
+        # Without a team, a Mac runs a build with an ad hoc signature.
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "-"
+        GENERATE_INFOPLIST_FILE: true
+        "INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphone*]": true
+        "INFOPLIST_KEY_UISupportedInterfaceOrientations[sdk=iphone*]": UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        # An iPad app in a window must support all four.
+        "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad[sdk=iphone*]": UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  Dorure:
+    build:
+      targets:
+        Dorure: all

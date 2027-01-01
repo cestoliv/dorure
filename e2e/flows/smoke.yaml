@@ -1,0 +1,11 @@
+# The app starts, and shows what the Rust core and the design system give it.
+version: 3
+steps:
+  - launch: fr.chevro.dorure
+  # The first start on a CI machine is slow.
+  - await: { text: { in: { id: smoke-title }, equals: Hello Dorure }, timeout: 60000 }
+  - assert: { text: { in: { id: smoke-priority }, equals: P1 } }
+  - assert: { visible: { id: smoke-icon } }
+  - assert: { visible: { id: smoke-emoji } }
+  - tap: { id: smoke-licences }
+  - await: { visible: { id: licences-text } }

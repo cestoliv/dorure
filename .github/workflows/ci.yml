@@ -52,3 +52,173 @@ jobs:
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'SELECT uuidv7()'
       - run: cargo nextest run --workspace --all-features --locked --profile ci
       - run: cargo deny --locked check
+
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env: &xcode
+      # The formatter comes with Xcode, so another version can ask for another format.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      SWIFTLINT_VERSION: 0.65.1
+      XCODEGEN_VERSION: 2.49.1
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+      # From the releases, because Homebrew installs only the newest version.
+      - &xcodegen
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o swiftlint.zip "https://github.com/realm/SwiftLint/releases/download/$SWIFTLINT_VERSION/portable_swiftlint.zip"
+          curl -fsSL --retry 3 -o xcodegen.zip "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          shasum -a 256 -c <<'EOF'
+          c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0  swiftlint.zip
+          85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip
+          EOF
+          unzip -q swiftlint.zip -d swiftlint
+          unzip -q xcodegen.zip
+          echo "$RUNNER_TEMP/swiftlint" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - run: swiftlint --strict
+        working-directory: apps/apple
+      # `swift format` cannot leave out the generated files by itself.
+      - run: git ls-files -- '*.swift' ':!:**/Generated/**' | xargs swift format lint --strict
+        working-directory: apps/apple
+      # It boots while the core builds, because the first boot takes minutes.
+      - run: |
+          udid=$(xcrun simctl create dorure "iPhone 17" iOS26.2)
+          xcrun simctl boot "$udid"
+          echo "UDID=$udid" >> "$GITHUB_ENV"
+      - &rust
+        run: rustup toolchain install
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2
+      # All three slices of the xcframework.
+      - run: apps/apple/build-core.sh --debug
+      - run: swift test --package-path apps/apple/DorureKit
+      - run: xcodegen generate --spec apps/apple/project.yml
+      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -destination 'platform=macOS,arch=arm64' -derivedDataPath target/xcode build
+      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -destination "id=$UDID" -derivedDataPath target/xcode build
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: xcrun simctl bootstatus "$UDID"
+      - run: xcrun simctl install "$UDID" target/xcode/Build/Products/Debug-iphonesimulator/Dorure.app
+      - run: npm run e2e -- --device "$UDID"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-ios
+          path: target/e2e
+          if-no-files-found: ignore
+
+  # The optimized core and the app that a release ships. It takes no simulator, so it runs apart.
+  apple-core:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env: *xcode
+    steps:
+      - *checkout
+      - *xcodegen
+      - *rust
+      - *rust-cache
+      - run: apps/apple/build-core.sh
+      - run: swift test --package-path apps/apple/DorureKit
+      - run: xcodegen generate --spec apps/apple/project.yml
+      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -configuration Release -destination 'generic/platform=macOS' -derivedDataPath target/xcode build
+      # Without a signature, because CI has no certificate.
+      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -configuration Release -destination 'generic/platform=iOS' -derivedDataPath target/xcode CODE_SIGNING_ALLOWED=NO build
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      KTLINT_VERSION: 2.0.0
+    steps:
+      - *checkout
+      - &java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      # The Java one, because the program for Linux crashes when it starts.
+      - run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ktlint" "https://github.com/ktlint/ktlint/releases/download/$KTLINT_VERSION/ktlint"
+          echo "863fb449dff3d682a28eef9d00efec86e7da80228a413a11d235eda7472478e5  $RUNNER_TEMP/ktlint" | shasum -a 256 -c
+          java -jar "$RUNNER_TEMP/ktlint"
+        working-directory: apps/android
+      # The runner has other versions of the NDK. It is large, and a download can arrive damaged.
+      - &ndk
+        run: |
+          for _ in 1 2 3; do
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;27.1.12297006" > /dev/null && exit
+          done
+          exit 1
+      - *rust
+      - *rust-cache
+      # The cache above keeps the program, so this takes time only once.
+      - &cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      # One ABI, that of the emulator. The next job builds both.
+      - run: ./gradlew lint testDebugUnitTest assembleDebug assembleRelease assembleDebugAndroidTest -PcargoProfile=dev -Pabis=x86_64
+        working-directory: apps/android
+      # The flow tests the minified app, because R8 can remove code that JNA finds by its name. An
+      # app needs a signature to install, so it gets a key that lives only for the job.
+      - run: |
+          mkdir -p target
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.keystore" -storepass android -alias ci -keyalg RSA -dname CN=ci
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$RUNNER_TEMP/ci.keystore" --ks-pass pass:android \
+            --out target/dorure.apk apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Without this rule, only root can use the hardware acceleration of the emulator.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          # Without the apps of Google, which only make the start slower.
+          target: default
+          arch: x86_64
+          profile: pixel_7
+          cores: 4
+          ram-size: 4096M
+          # On a slow start, Android covers the app with a dialog such as "System UI isn't
+          # responding". The first line prevents new ones. One can already be open, because the
+          # action presses a key before the script, so the second line closes it.
+          # Each line runs in its own shell. The flow takes a screenshot itself, because Argent
+          # can miss it on Android, and the emulator is gone after this step.
+          script: |
+            adb shell settings put global hide_error_dialogs 1
+            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
+            adb install -r target/dorure.apk
+            npm run e2e -- --device emulator-5554 || { mkdir -p target/e2e; adb exec-out screencap -p > target/e2e/screen.png; exit 1; }
+            cd apps/android && ./gradlew connectedDebugAndroidTest -PcargoProfile=dev -Pabis=x86_64
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-android
+          path: target/e2e
+          if-no-files-found: ignore
+
+  # The app and its library for real devices: optimized, for both ABIs. It takes no emulator, so it
+  # runs apart.
+  android-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *java
+      - *ndk
+      - *rust
+      - *rust-cache
+      - *cargo-ndk
+      - run: ./gradlew assembleRelease
+        working-directory: apps/android

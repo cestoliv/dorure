@@ -18,6 +18,7 @@ use super::{
 
 /// The tasks that match every condition. The default has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TaskQuery {
     pub workspace_id: Option<Uuid>,
     pub project_id: Option<Uuid>,
@@ -34,6 +35,7 @@ pub struct TaskQuery {
 
 /// A change that the server refused. It no longer shows, and it is kept until it is dismissed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Rejected {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -166,6 +168,7 @@ fn rejected(row: &Row) -> Result<Rejected, Error> {
     })
 }
 
+#[cfg_attr(feature = "uniffi", uniffi::export)]
 impl Client {
     pub fn workspaces(&self) -> Result<Vec<Workspace>, Error> {
         list(

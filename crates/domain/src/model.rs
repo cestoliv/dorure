@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Status {
     Draft,
     #[default]
@@ -39,6 +40,7 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum CloseKind {
     Completed,
     MergedPr,
@@ -64,6 +66,7 @@ impl CloseKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum LinkKind {
     NextToStart,
     ImplementedBy,
@@ -83,6 +86,7 @@ impl LinkKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum WorkspaceKind {
     Personal,
     Shared,
@@ -100,6 +104,7 @@ impl WorkspaceKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Role {
     Owner,
     Admin,
@@ -142,6 +147,7 @@ impl TokenKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum EntityKind {
     Workspace,
     Member,
@@ -173,6 +179,7 @@ impl EntityKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct CloseReason {
     pub kind: CloseKind,
     pub url: Option<String>,
@@ -182,6 +189,7 @@ pub struct CloseReason {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Workspace {
     pub id: Uuid,
     pub name: String,
@@ -192,6 +200,7 @@ pub struct Workspace {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Project {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -207,6 +216,7 @@ pub struct Project {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record), uniffi(name = "TodoTask"))]
 pub struct Task {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -235,6 +245,7 @@ pub struct Task {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TaskView {
     #[serde(flatten)]
     pub task: Task,
@@ -243,6 +254,7 @@ pub struct TaskView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record), uniffi(name = "TaskLabel"))]
 pub struct Label {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -256,6 +268,7 @@ pub struct Label {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TaskLink {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -267,6 +280,7 @@ pub struct TaskLink {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Comment {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -279,6 +293,7 @@ pub struct Comment {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SearchHit {
     pub task: TaskView,
     /// The comment of the task that matches, or `None` when the task itself does.
@@ -332,6 +347,7 @@ pub struct User {
 /// A person in a workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Member {
     /// The actor id, which tasks and comments refer to.
     pub id: Uuid,
@@ -373,6 +389,7 @@ pub struct NewInvitation {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Bot {
     /// The actor id, which tasks and comments refer to.
     pub id: Uuid,
@@ -538,6 +555,7 @@ pub struct WorkspacePatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct NewProject {
     pub name: String,
     pub parent_id: Option<Uuid>,
@@ -594,6 +612,7 @@ pub struct ProjectPatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct NewTask {
     pub title: String,
     /// Without a project and a parent, the task goes to the Inbox.
@@ -728,6 +747,7 @@ pub struct TaskPatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct NewLabel {
     pub name: String,
     pub color: Option<String>,
@@ -773,6 +793,7 @@ pub struct LabelPatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct NewLink {
     pub kind: LinkKind,
     pub target_task_id: Uuid,
@@ -814,7 +835,14 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
-/// jiff also reads a full timestamp as a date and drops the offset, which can store the wrong day.
+/// Reads YYYY-MM-DD. jiff also reads a full timestamp as a date and drops the offset, which can
+/// store the wrong day.
+pub(crate) fn iso_date(text: &str) -> Option<Date> {
+    text.parse()
+        .ok()
+        .filter(|date: &Date| text.len() == 10 && date.to_string() == text)
+}
+
 /// `T` is the optional date of a new task, or the same inside the outer `Option` of a patch.
 fn plain_date<'de, T: From<Option<Date>>, D: Deserializer<'de>>(
     deserializer: D,
@@ -822,9 +850,7 @@ fn plain_date<'de, T: From<Option<Date>>, D: Deserializer<'de>>(
     let Some(text) = Option::<String>::deserialize(deserializer)? else {
         return Ok(None.into());
     };
-    text.parse()
-        .ok()
-        .filter(|date: &Date| text.len() == 10 && date.to_string() == text)
+    iso_date(&text)
         .map(|date| Some(date).into())
         .ok_or_else(|| D::Error::custom("expected a date as YYYY-MM-DD"))
 }

@@ -17,13 +17,12 @@ crates/core      client shared with Swift and Kotlin through UniFFI, and used by
                  HTTP client, offline sync engine, SQLite store, quick-add parser
 crates/cli       the `dorure` binary
 crates/mcp       the MCP server
+crates/design    writes the Swift and Kotlin files of `design`
 apps/apple       one SwiftUI multiplatform project for iOS and macOS
 apps/android     Compose
-design           tokens.json, shared by the apps
+design           colours, text styles, icons and emoji, shared by the apps
 e2e/flows        one Argent flow per feature, shared by the apps
 ```
-
-`e2e/flows`, `design/tokens.json` and the app projects do not exist yet.
 
 All business logic lives in Rust. The apps hold only UI and platform code.
 
@@ -32,7 +31,10 @@ with Rust's own `core`.
 
 ## Commands
 
-CI runs these checks. A pull request merges only when all of them pass:
+GitHub Actions is off for now, so a pull request has no checks to wait for. Run these checks
+locally, and those of the apps that you change. A pull request merges only when all of them
+pass. `.github/workflows/ci.yml` has the full list. To turn it on again, run
+`gh workflow enable ci`.
 
 ```sh
 cargo fmt --all --check
@@ -98,6 +100,56 @@ the clients reach S3. `DORURE_S3_REGION` is `garage` by default.
 For the first account, run `cargo run -p dorure-server -- invite <email>` with the
 same variables. It prints a sign-up link that makes a server admin. For an address
 that has an account, it makes that account a server admin.
+
+### Apps
+
+`apps/apple/README.md`, `apps/android/README.md` and `design/README.md` have the
+commands and rules of each part. Read the one that you work on. In short:
+
+```sh
+apps/apple/build-core.sh --debug      # the Rust core for Swift, after each change of it
+cargo run -p dorure-design            # after a change in design, then commit the result
+```
+
+Gradle builds the Rust core for Kotlin by itself.
+
+- `crates/domain` and `crates/core` export real types to Swift and Kotlin with the cargo
+  feature `uniffi`. There are no mirror types.
+- Some names differ in the apps, because the platforms use them: `Task` is `TodoTask`,
+  `Label` is `TaskLabel`, the sync `Error` is `CoreError` (`CoreException` in Kotlin), the
+  quick-add `Context` is `QuickAddContext`, and `parse` is `parseQuickAdd`.
+- An id, a date and a time are strings in the apps. A malformed one is an error that the app
+  can catch, but not a `CoreError`.
+- When you add a public function to `Client`, export it and add its name to
+  `crates/core/tests/bindings.rs`.
+- A project stores the Phosphor name of its icon (`device-mobile`) or the emoji itself, and
+  the name of its colour (`cobalt`). Never rename or remove one. An app that does not know
+  a name shows a fallback.
+- To add an icon, follow "Icons" in `design/README.md`.
+
+### Flows
+
+A flow is a test in `e2e/flows` that runs unchanged on iOS and Android, with Argent. It
+needs Node 24. Install the app on a running simulator or emulator, then:
+
+```sh
+npm ci
+npm run e2e -- --device <UDID or serial>
+```
+
+This runs every flow. A failed step leaves a screenshot in `target/e2e`, but Argent can miss
+it on Android. Always name the device, because Argent picks any running one without it, also
+a phone.
+
+- Select by `id`, not by role. Argent gives some views a wrong role on iOS. The id is the
+  `accessibilityIdentifier` in Swift and the `testTag` in Kotlin, with the same text.
+- To run one flow, use `npx --no-install argent e2e run e2e/flows/<feature>.yaml --device <id>`.
+  `argent e2e check <file>` finds mistakes without a device.
+- Use the Argent of the repo, not a global one. Each installation has its own tool server,
+  so versions do not disturb each other.
+- `.mcp.json` gives the same Argent to Claude Code. To write a flow, read its skill
+  `argent-create-e2e` with the tool `get-skill`. The recorder saves to `.argent/e2e`, so move
+  the file to `e2e/flows`.
 
 ## Product decisions
 

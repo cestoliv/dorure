@@ -17,6 +17,7 @@ use words::{Cursor, Word, fold, utf16_len};
 
 /// A range of UTF-16 code units, the unit of `NSRange` and of Kotlin strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Span {
     pub start: u32,
     pub end: u32,
@@ -24,12 +25,14 @@ pub struct Span {
 
 /// A project or a label that the line can name.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Candidate {
     pub id: String,
     pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PersonKind {
     Human,
     Bot,
@@ -37,6 +40,7 @@ pub enum PersonKind {
 
 /// Someone that `+name` can name. A human becomes the assignee, a bot the delegate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Person {
     pub id: String,
     pub name: String,
@@ -44,6 +48,11 @@ pub struct Person {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "uniffi",
+    derive(uniffi::Record),
+    uniffi(name = "QuickAddContext")
+)]
 pub struct Context {
     /// The clock on the user's wall.
     pub now: DateTime,
@@ -56,6 +65,7 @@ pub struct Context {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Priority {
     P1,
     P2,
@@ -64,6 +74,7 @@ pub enum Priority {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Moment {
     pub date: Date,
     /// `None` means all day.
@@ -73,6 +84,7 @@ pub struct Moment {
 /// The rule drives [`QuickAdd::start`] when the line has a start, and
 /// [`QuickAdd::due`] otherwise. That date is the first one of the series.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Recurrence {
     /// An RRULE value (RFC 5545), without a DTSTART.
     pub rule: String,
@@ -81,6 +93,7 @@ pub struct Recurrence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TokenKind {
     Project,
     Label,
@@ -98,12 +111,14 @@ pub enum TokenKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Token {
     pub span: Span,
     pub kind: TokenKind,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct QuickAdd {
     /// The line without its tokens. It can be empty.
     pub title: String,
