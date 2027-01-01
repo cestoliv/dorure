@@ -3,8 +3,8 @@
 use std::{collections::HashMap, iter::successors};
 
 use dorure_domain::{
-    Bot, Comment, EntityKind, Label, Member, Project, Status, Task, TaskLink, TaskView, Workspace,
-    out_of_scope_labels,
+    Bot, Comment, EntityKind, Label, Member, Project, SearchHit, Status, Task, TaskLink, TaskView,
+    Workspace, out_of_scope_labels,
 };
 use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params, params_from_iter};
@@ -30,13 +30,6 @@ pub struct TaskQuery {
     pub delegate_id: Option<Uuid>,
     /// Due on this day or before.
     pub due_by: Option<Date>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SearchHit {
-    pub task: TaskView,
-    /// The comment of the task that matches, or `None` when the task itself does.
-    pub comment: Option<Comment>,
 }
 
 /// A change that the server refused. It no longer shows, and it is kept until it is dismissed.
@@ -152,7 +145,7 @@ fn views(db: &Connection, tasks: Vec<Task>) -> Result<Vec<TaskView>, Error> {
 
 /// The full-text query for what a person typed: each word is the start of a word in the text.
 /// Quotes take the meaning away from every other character. A word of signs alone matches nothing,
-/// so it is left out.
+/// so it is left out. `routes/search.rs` in the server has the same rules.
 fn full_text(text: &str) -> String {
     let words = text
         .split(|c: char| c.is_whitespace() || c == '\0')

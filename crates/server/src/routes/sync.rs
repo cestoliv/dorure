@@ -420,12 +420,13 @@ async fn changes(
         comments: rows!(comments, Comment),
         deleted: Vec::new(),
     };
-    // What changed and has no live row is gone. The workspace, its members and its bots stay.
+    // What changed and has no live row is gone. The workspace, its members and its bots stay, and a
+    // device holds no attachments.
     let mut gone = named.unwrap_or_default();
     gone.retain(|(kind, _)| {
         !matches!(
             kind,
-            EntityKind::Workspace | EntityKind::Member | EntityKind::Bot
+            EntityKind::Workspace | EntityKind::Member | EntityKind::Bot | EntityKind::Attachment
         )
     });
     macro_rules! live {

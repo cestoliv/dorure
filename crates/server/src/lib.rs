@@ -12,8 +12,10 @@ pub mod extract;
 mod mail;
 mod password;
 mod routes;
+mod s3;
 
 pub use routes::{app, invite_admin};
+pub use s3::S3;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
@@ -39,17 +41,18 @@ impl AppState {
     }
 }
 
-/// It has no `Debug`, because the transport holds a password.
+/// It has no `Debug`, because the transport holds a password and `S3` a secret.
 pub struct Config {
     pub public_url: String,
     pub smtp: AsyncSmtpTransport<Tokio1Executor>,
     pub mail_from: Mailbox,
+    pub s3: S3,
 }
 
 impl Config {
     /// An error names the variable. It does not show the SMTP URL or the cause, which can quote it,
     /// because the URL holds a password.
-    pub fn new(public_url: &str, smtp_url: &str, mail_from: &str) -> Result<Self, String> {
+    pub fn new(public_url: &str, smtp_url: &str, mail_from: &str, s3: S3) -> Result<Self, String> {
         if !public_url.starts_with("https://") && !public_url.starts_with("http://") {
             return Err("DORURE_PUBLIC_URL: expected an http or https URL".to_owned());
         }
@@ -65,6 +68,7 @@ impl Config {
             public_url: public_url.to_owned(),
             smtp,
             mail_from,
+            s3,
         })
     }
 }

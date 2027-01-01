@@ -2,7 +2,7 @@
 
 use std::env;
 
-use dorure_server::{AppState, Config, MIGRATOR, app, invite_admin};
+use dorure_server::{AppState, Config, MIGRATOR, S3, app, invite_admin};
 use sqlx::PgPool;
 use tokio::{net::TcpListener, signal};
 
@@ -24,11 +24,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn var(name: &str) -> Result<String, String> {
-    env::var(name).map_err(|error| match error {
-        env::VarError::NotPresent => format!("{name} is not set"),
+    match env::var(name) {
+        // Docker Compose gives an empty value for a variable that is not set.
+        Ok(value) if value.is_empty() => Err(format!("{name} is not set")),
+        Ok(value) => Ok(value),
+        Err(env::VarError::NotPresent) => Err(format!("{name} is not set")),
         // The value can hold a password.
-        env::VarError::NotUnicode(_) => format!("{name} is not valid text"),
-    })
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid text")),
+    }
 }
 
 async fn database() -> Result<PgPool, Box<dyn std::error::Error>> {
@@ -38,12 +41,21 @@ async fn database() -> Result<PgPool, Box<dyn std::error::Error>> {
 }
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let region = var("DORURE_S3_REGION").unwrap_or_else(|_| "garage".to_owned());
+    let s3 = S3::new(
+        &var("DORURE_S3_ENDPOINT")?,
+        &region,
+        &var("DORURE_S3_BUCKET")?,
+        &var("DORURE_S3_ACCESS_KEY_ID")?,
+        &var("DORURE_S3_SECRET_ACCESS_KEY")?,
+    )?;
     let config = Config::new(
         &var("DORURE_PUBLIC_URL")?,
         &var("DORURE_SMTP_URL")?,
         &var("DORURE_MAIL_FROM")?,
+        s3,
     )?;
-    let listen = env::var("DORURE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".to_owned());
+    let listen = var("DORURE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".to_owned());
     let state = AppState::new(database().await?, config);
 
     let listener = TcpListener::bind(&listen).await?;

@@ -14,7 +14,7 @@ use axum::{
 };
 use dorure_domain::TokenKind;
 use dorure_server::{
-    AppState, Config, app,
+    AppState, Config, S3, app,
     auth::{Holder, digest, issue},
 };
 use serde_json::{Value, json};
@@ -46,6 +46,7 @@ impl App {
             "https://dorure.test/",
             smtp_url,
             "Dorure <dorure@dorure.test>",
+            s3().expect("an S3"),
         )
         .expect("a config");
         app(AppState::new(pool.clone(), config))
@@ -227,6 +228,18 @@ impl App {
         .await
         .expect("events")
     }
+}
+
+/// The bucket of the Garage container that `CLAUDE.md` describes.
+pub fn s3() -> Result<S3, String> {
+    let endpoint = std::env::var("DORURE_S3_ENDPOINT");
+    S3::new(
+        endpoint.as_deref().unwrap_or("http://127.0.0.1:3900"),
+        "garage",
+        "dorure",
+        &format!("GK{}", "0".repeat(32)),
+        &"0".repeat(64),
+    )
 }
 
 /// The secret in the first link of a text.

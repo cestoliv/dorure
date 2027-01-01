@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use common::{App, lock_wait, secret_of};
 use dorure_domain::TokenKind;
 use dorure_server::{
-    Config,
+    Config, S3,
     auth::{Holder, digest, issue},
     invite_admin,
 };
@@ -114,7 +114,8 @@ fn refused((status, error): (StatusCode, Value), expected: u16, code: &str) {
 fn a_bad_config_names_the_variable_only() {
     let smtp = "smtps://dorure:hunter2@mail.example.com";
     let from = "Dorure <dorure@example.com>";
-    assert!(Config::new("https://dorure.test", smtp, from).is_ok());
+    let s3 = || common::s3().unwrap();
+    assert!(Config::new("https://dorure.test", smtp, from, s3()).is_ok());
     for (url, smtp, from, name) in [
         ("dorure.test", smtp, from, "DORURE_PUBLIC_URL"),
         (
@@ -131,9 +132,14 @@ fn a_bad_config_names_the_variable_only() {
         ),
         ("https://dorure.test", smtp, "Dorure", "DORURE_MAIL_FROM"),
     ] {
-        let error = Config::new(url, smtp, from).err().unwrap();
+        let error = Config::new(url, smtp, from, s3()).err().unwrap();
         assert!(error.starts_with(name), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
+    }
+    for endpoint in ["", "s3.example.com", "s3://bucket", "http://"] {
+        let error = S3::new(endpoint, "garage", "dorure", "id", "hunter2").err();
+        let expected = "DORURE_S3_ENDPOINT: expected an http or https URL";
+        assert_eq!(error.as_deref(), Some(expected), "{endpoint}");
     }
 }
 

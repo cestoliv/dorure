@@ -1306,6 +1306,7 @@ async fn openapi_lists_every_route(pool: PgPool) {
         ("/v1/oauth/device/approve".to_owned(), vec!["post"]),
         ("/v1/invitations".to_owned(), vec!["post"]),
         ("/v1/me".to_owned(), vec!["get"]),
+        ("/v1/search".to_owned(), vec!["get"]),
         ("/v1/sync/push".to_owned(), vec!["post"]),
         ("/v1/sync/pull".to_owned(), vec!["get"]),
         ("/v1/tokens".to_owned(), vec!["get", "post"]),
@@ -1359,6 +1360,14 @@ async fn openapi_lists_every_route(pool: PgPool) {
         (
             format!("{workspace}/comments/{{comment_id}}"),
             vec!["patch", "delete"],
+        ),
+        (
+            format!("{workspace}/tasks/{{task_id}}/attachments"),
+            vec!["post"],
+        ),
+        (
+            format!("{workspace}/attachments/{{attachment_id}}"),
+            vec!["get"],
         ),
     ];
     let expected: BTreeSet<String> = expected

@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 argon2 = "0.6.0"
+aws-sdk-s3 = { version = "1.168.0", default-features = false, features = ["rt-tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "macros", "query", "tokio", "ws"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.4"

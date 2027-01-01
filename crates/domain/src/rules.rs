@@ -1,6 +1,6 @@
 //! The rules that do not need a database.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jiff::{Timestamp, civil::Date};
 use uuid::Uuid;
@@ -171,6 +171,14 @@ pub fn creates_cycle<I: IntoIterator<Item = Uuid>>(
     false
 }
 
+/// The attachments that a Markdown text names, as `dorure://attachment/<id>`.
+pub fn attachment_ids(markdown: &str) -> BTreeSet<Uuid> {
+    let after = markdown.split("dorure://attachment/").skip(1);
+    after
+        .filter_map(|rest| Uuid::try_parse(rest.get(..36)?).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::{ToSpan, civil::date};
@@ -339,5 +347,23 @@ mod tests {
         };
         assert!(creates_cycle(id(4), id(1), follow_ups));
         assert!(!creates_cycle(id(2), id(4), follow_ups));
+    }
+
+    #[test]
+    fn attachment_references() {
+        let [a, b] = [id(1), id(0xab)];
+        let text = format!(
+            "![a](dorure://attachment/{a}) and again dorure://attachment/{a}, \
+             [bad](dorure://attachment/123) dorure://attachment/{b}"
+        );
+        assert_eq!(attachment_ids(&text), BTreeSet::from([a, b]));
+        for text in [
+            format!("no reference to {a}"),
+            format!("dorure://attachment/é{a}"),
+            // The 36th byte is inside a character.
+            format!("dorure://attachment/{}é", "0".repeat(35)),
+        ] {
+            assert_eq!(attachment_ids(&text), BTreeSet::new(), "{text}");
+        }
     }
 }

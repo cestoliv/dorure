@@ -48,6 +48,8 @@ INSERT INTO task_links (id, workspace_id, source_task_id, target_task_id, kind) 
     (id('a-link'), id('a'), id('a-subtask'), id('a-task'), 'superseded_by');
 INSERT INTO comments (id, workspace_id, task_id, author_id, body_md, edited_at) VALUES
     (id('a-comment'), id('a'), id('a-task'), id('a-user'), 'Hello', now());
+INSERT INTO attachments (id, workspace_id, task_id, comment_id, file_name, mime_type, size_bytes, uploaded_by) VALUES
+    (id('a-attachment'), id('a'), id('a-task'), id('a-comment'), 'a.txt', 'text/plain', 1, id('a-user'));
 INSERT INTO events (workspace_id, seq, actor_id, entity_type, entity_id, kind, payload) VALUES
     (id('a'), 1, id('a-user'), 'task', id('a-task'), 'task.created', '{}'),
     (id('a'), 2, NULL, 'task', id('a-task'), 'task.updated', '{}');
@@ -109,8 +111,13 @@ async fn cross_workspace_references_are_refused(pool: PgPool) {
         ("INSERT INTO label_projects VALUES (id('a'), id('b-label'), id('a-project'))", "label_projects_label_fkey"),
         ("UPDATE task_links SET target_task_id = id('b-task')", "task_links_target_fkey"),
         ("UPDATE task_links SET source_task_id = id('b-task')", "task_links_source_fkey"),
-        ("UPDATE comments SET task_id = id('b-task')", "comments_task_fkey"),
+        // Without its file, whose key would refuse the change first.
+        ("WITH untied AS (UPDATE attachments SET comment_id = NULL)
+          UPDATE comments SET task_id = id('b-task')", "comments_task_fkey"),
         ("UPDATE comments SET author_id = id('b-user')", "comments_author_fkey"),
+        ("UPDATE attachments SET task_id = id('b-task'), comment_id = NULL", "attachments_task_fkey"),
+        ("UPDATE attachments SET task_id = id('a-subtask')", "attachments_comment_fkey"),
+        ("UPDATE attachments SET uploaded_by = id('b-user')", "attachments_uploaded_by_fkey"),
         ("UPDATE events SET actor_id = id('b-user')", "events_actor_fkey"),
         ("UPDATE bots SET workspace_id = id('a') WHERE actor_id = id('b-bot')", "bots_actor_fkey"),
         ("UPDATE tokens SET bot_id = id('b-bot') WHERE id = id('bot-token')", "tokens_bot_fkey"),
@@ -435,6 +442,7 @@ async fn ids_are_uuid_v7(pool: PgPool) {
     .unwrap();
     let expected = [
         "actors",
+        "attachments",
         "comments",
         "events",
         "invitations",

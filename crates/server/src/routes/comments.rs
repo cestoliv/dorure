@@ -6,7 +6,10 @@ use serde::Deserialize;
 use sqlx::{PgExecutor, types::Json as Row};
 use uuid::Uuid;
 
-use super::tasks::{self, TaskPath};
+use super::{
+    attachments,
+    tasks::{self, TaskPath},
+};
 use crate::{
     AppState,
     auth::{Anyone, Person, Scope},
@@ -118,6 +121,7 @@ pub(super) async fn create(
             Some(&comment),
         )
         .await?;
+    attachments::tie(write, scope, &comment).await?;
     Ok(comment)
 }
 
@@ -175,6 +179,7 @@ pub(super) async fn update(
     write
         .event("comment", id, "updated", Some(&before), Some(&after))
         .await?;
+    attachments::tie(write, scope, &after).await?;
     Ok(after)
 }
 

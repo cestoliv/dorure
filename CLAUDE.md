@@ -56,8 +56,21 @@ docker run -d --name dorure-pg -p 127.0.0.1:5432:5432 \
 export DATABASE_URL=postgres://postgres@127.0.0.1:5432/dorure
 ```
 
-The server needs four variables, and does not start without them. Locally, a
-container catches its mails and shows them at `http://127.0.0.1:8025`:
+The attachment tests also need Garage, at `DORURE_S3_ENDPOINT`, by default
+`http://127.0.0.1:3900`. The keys are for tests only. From the root of the repo, run:
+
+```sh
+docker run -d --name dorure-garage -p 127.0.0.1:3900:3900 \
+  -v "$PWD/crates/server/tests/garage.toml:/etc/garage.toml:ro" \
+  -e GARAGE_DEFAULT_ACCESS_KEY=GK00000000000000000000000000000000 \
+  -e GARAGE_DEFAULT_SECRET_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
+  -e GARAGE_DEFAULT_BUCKET=dorure \
+  dxflrs/garage:v2.5.0 /garage server --single-node --default-bucket
+```
+
+The server needs eight variables, and does not start without them. Locally, it uses
+the Garage above, and a container catches its mails and shows them at
+`http://127.0.0.1:8025`:
 
 ```sh
 docker run -d -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit
@@ -65,13 +78,22 @@ export DATABASE_URL=postgres://postgres@127.0.0.1:5432/dorure
 export DORURE_PUBLIC_URL=http://127.0.0.1:3000
 export DORURE_SMTP_URL=smtp://127.0.0.1:1025
 export DORURE_MAIL_FROM='Dorure <dorure@example.com>'
+export DORURE_S3_ENDPOINT=http://127.0.0.1:3900
+export DORURE_S3_BUCKET=dorure
+export DORURE_S3_ACCESS_KEY_ID=GK00000000000000000000000000000000
+export DORURE_S3_SECRET_ACCESS_KEY=0000000000000000000000000000000000000000000000000000000000000000
 cargo run -p dorure-server
 ```
+
+To use the shared dev bucket in place of the local Garage, load the S3 variables of
+`.env`, which `wt` copies into each new worktree: `set -a; . ./.env; set +a`. Do not
+load it before the tests, because they need the local Garage.
 
 It migrates the database and listens on `DORURE_LISTEN`, by default
 `127.0.0.1:3000`. The OpenAPI document is at `/v1/openapi.json`. A remote mail
 server needs `smtps://` or `?tls=required` in `DORURE_SMTP_URL`, because plain
-`smtp://` sends the password unencrypted.
+`smtp://` sends the password unencrypted. `DORURE_S3_ENDPOINT` is the URL at which
+the clients reach S3. `DORURE_S3_REGION` is `garage` by default.
 
 For the first account, run `cargo run -p dorure-server -- invite <email>` with the
 same variables. It prints a sign-up link that makes a server admin. For an address
@@ -89,6 +111,22 @@ that has an account, it makes that account a server admin.
 - A task has a title, a Markdown description with inline attachments, a priority
   from P1 to P4, a due date, a start date, labels, subtasks at any depth,
   comments and typed links.
+
+### Attachments
+
+- A file belongs to a task. People and bots can upload and download.
+- The client declares the name, the MIME type and the size, and then sends the bytes
+  straight to S3 with a presigned URL. No bytes pass through the server.
+- The URL signs the size and the type, so S3 refuses anything else. There is no call
+  to finish an upload. A download of a file whose upload never finished answers 404.
+- Both URLs last 15 minutes. A download is always saved, never shown by the browser.
+- Markdown names a file as `dorure://attachment/<id>`. A client writes the reference
+  only after the upload works. A reference that matches nothing is plain text.
+- The first comment that names a file of its task takes it, through REST or sync. The
+  file stays with it when an edit removes the reference.
+- A file goes out of reach with its task, but not with its comment. Its bytes stay in
+  S3.
+- Devices hold no attachments, and a pull does not name them.
 
 ### Statuses
 
@@ -128,8 +166,8 @@ that has an account, it makes that account a server admin.
 - The payload is versioned and carries the full context.
 - A bot can comment, set In progress or Error, create subtasks and follow-ups,
   close with a reason, and ask a question ("waiting for you").
-- For now, a bot token can only read the workspace, comment and edit its own
-  comments.
+- For now, a bot token can only read the workspace, comment, edit its own comments and
+  attach files.
 - Admins and owners manage bots and their tokens. Removing an admin does not revoke
   the bot tokens they made. The token list names who made each one.
 - A bot cannot delete or change settings. An agent can still use the
@@ -171,7 +209,14 @@ that has an account, it makes that account a server admin.
 - `Client::sync` and `Client::run` need a tokio runtime with timers and network. The other
   functions of `Client` need none.
 - Each account has its own SQLite file. Workspaces, members and bots change online only.
-- Search uses Postgres full-text on the server and SQLite FTS5 on devices.
+- Search uses Postgres full-text on the server and SQLite FTS5 on devices. `GET /v1/search`
+  covers every workspace of the caller, also for a bot.
+- Both searches match the same way: every piece between spaces must be in one task or in one
+  comment. Punctuation separates words, and the words of one piece are next to each other, in
+  order. The end of a piece can be missing. Accents and case do not matter. Change `full_text` in
+  `crates/core/src/sync/query.rs` and `crates/server/src/routes/search.rs` together.
+- The migration creates the `unaccent` extension. The owner of the database can do that. For
+  another user, create the extension first.
 
 ### Auth
 
@@ -199,7 +244,7 @@ that has an account, it makes that account a server admin.
 - The server runs with Docker Compose. It uses the host's existing reverse proxy
   and backups.
 - Mail goes through the existing self-hosted mail server.
-- Attachments live in Garage S3 with presigned URLs, up to 100 MB per file.
+- Attachments live in Garage S3 with presigned URLs, up to 100 MiB per file.
 - Push goes through APNs (`.p8` key) and FCM.
 
 ### Quality

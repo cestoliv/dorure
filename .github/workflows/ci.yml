@@ -29,6 +29,17 @@ jobs:
       DATABASE_URL: postgres://postgres@localhost:5432/dorure
     steps:
       - uses: actions/checkout@v7
+      # Not a service, because those start before the checkout, and Garage needs its config file.
+      - run: |
+          docker run -d --name garage -p 127.0.0.1:3900:3900 \
+            -v "$PWD/crates/server/tests/garage.toml:/etc/garage.toml:ro" \
+            -e GARAGE_DEFAULT_ACCESS_KEY=GK00000000000000000000000000000000 \
+            -e GARAGE_DEFAULT_SECRET_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
+            -e GARAGE_DEFAULT_BUCKET=dorure \
+            dxflrs/garage:v2.5.0 /garage server --single-node --default-bucket
+          # Any answer will do. An unsigned request gets a 403.
+          curl -s -o /dev/null --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:3900 \
+            || { docker logs garage; exit 1; }
       # Installs the version and components that rust-toolchain.toml pins.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

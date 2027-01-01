@@ -142,7 +142,7 @@ async fn check_assignee(write: &mut Write, scope: &Scope, assignee: Uuid) -> Res
 }
 
 /// Two queries, however many tasks there are.
-async fn views(
+pub(super) async fn views(
     db: &mut PgConnection,
     scope: &Scope,
     tasks: Vec<Task>,

@@ -14,13 +14,14 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+pub use dorure_domain::SearchHit;
 use dorure_domain::{EntityKind, RuleError};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 pub use edit::{LabelEdit, ProjectEdit, Spot, TaskEdit};
 use net::Net;
-pub use query::{Rejected, SearchHit, TaskQuery};
+pub use query::{Rejected, TaskQuery};
 use store::{Store, Write};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
