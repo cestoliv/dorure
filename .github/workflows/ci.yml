@@ -55,7 +55,7 @@ jobs:
 
   apple:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     env: &xcode
       # The formatter comes with Xcode, so another version can ask for another format.
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -95,22 +95,39 @@ jobs:
       # All three slices of the xcframework.
       - run: apps/apple/build-core.sh --debug
       - run: swift test --package-path apps/apple/DorureKit
+      # From Homebrew, because the macOS runners have no Docker. The schema needs Postgres 18.
+      - run: |
+          brew install --quiet postgresql@18
+          bin=$(brew --prefix postgresql@18)/bin
+          "$bin/initdb" -D "$RUNNER_TEMP/postgres" -U postgres -A trust --locale=C --encoding=UTF8
+          "$bin/pg_ctl" -D "$RUNNER_TEMP/postgres" -l "$RUNNER_TEMP/postgres.log" -w start
+      # The server of the UI tests and the flow. It uses no Garage.
+      - run: |
+          cargo build --locked -p dorure-server --example e2e
+          nohup target/debug/examples/e2e > target/e2e-server.log 2>&1 &
+          curl -fsS -o /dev/null --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:3000/v1/openapi.json \
+            || { cat target/e2e-server.log; exit 1; }
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
       - run: xcodegen generate --spec apps/apple/project.yml
-      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -destination 'platform=macOS,arch=arm64' -derivedDataPath target/xcode build
-      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -destination "id=$UDID" -derivedDataPath target/xcode build
+      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -destination 'platform=macOS,arch=arm64' -derivedDataPath target/xcode test
+      - run: xcrun simctl bootstatus "$UDID"
+      - run: xcodebuild -quiet -project apps/apple/Dorure.xcodeproj -scheme Dorure -destination "id=$UDID" -derivedDataPath target/xcode test
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: xcrun simctl bootstatus "$UDID"
       - run: xcrun simctl install "$UDID" target/xcode/Build/Products/Debug-iphonesimulator/Dorure.app
       - run: npm run e2e -- --device "$UDID"
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: e2e-ios
-          path: target/e2e
+          path: |
+            target/e2e
+            target/e2e-server.log
+            target/xcode/Logs/Test
           if-no-files-found: ignore
 
   # The optimized core and the app that a release ships. It takes no simulator, so it runs apart.

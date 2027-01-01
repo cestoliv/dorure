@@ -11,7 +11,7 @@ mod tests;
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
 pub use dorure_domain::SearchHit;
@@ -20,7 +20,7 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 pub use edit::{LabelEdit, ProjectEdit, Spot, TaskEdit};
-use net::Net;
+pub(crate) use net::{Net, server};
 pub use query::{Rejected, TaskQuery};
 use store::{Store, Write};
 
@@ -86,7 +86,7 @@ pub struct Item {
     pub id: Uuid,
 }
 
-/// What one transaction changed.
+/// What one transaction changed, or a sync that failed or worked again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Change {
@@ -96,13 +96,15 @@ pub struct Change {
     pub items: Vec<Item>,
     /// Whether the list of rejections changed.
     pub rejected: bool,
+    /// Whether `is_offline` or `is_broken` changed. It comes alone.
+    pub connection: bool,
 }
 
 #[cfg_attr(feature = "uniffi", uniffi::export(foreign))]
 pub trait Listener: Send + Sync {
-    /// Runs after each transaction that changed something, on the thread that made it. It can call
-    /// the client. It must not throw or panic: the change is saved already, and the call that made it
-    /// would fail.
+    /// Runs after each transaction that changed something and after a sync that changed
+    /// `is_offline` or `is_broken`, on the thread that did it. It can call the client. It must not
+    /// throw or panic: the change is saved already, and the call that made it would fail.
     fn changed(&self, change: Change);
 }
 
@@ -120,6 +122,8 @@ pub struct Client {
     store: Mutex<Store>,
     listeners: Mutex<Listeners>,
     net: Net,
+    offline: AtomicBool,
+    broken: AtomicBool,
     /// Held during a sync. Take it before the lock of the store.
     turn: tokio::sync::Mutex<()>,
     /// These tell the loop to sync, and keep one call for a loop that is busy.
@@ -143,11 +147,13 @@ impl Client {
     )]
     #[cfg_attr(feature = "uniffi", uniffi::constructor)]
     pub fn open(path: String, server_url: String, token: String) -> Result<Arc<Self>, Error> {
-        let net = Net::new(&server_url, &token)?;
+        let net = Net::new(&server_url, Some(&token))?;
         Ok(Arc::new(Self {
             store: Mutex::new(Store::open(&path)?),
             listeners: Mutex::default(),
             net,
+            offline: AtomicBool::default(),
+            broken: AtomicBool::default(),
             turn: tokio::sync::Mutex::default(),
             writes: Notify::new(),
             wakes: Notify::new(),

@@ -509,6 +509,7 @@ impl Write<'_> {
         Ok(Change {
             items,
             rejected: self.rejected,
+            connection: false,
         })
     }
 }

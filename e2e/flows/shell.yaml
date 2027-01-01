@@ -1,0 +1,40 @@
+# Sign in, see an empty Today, open each list, and sign out. It needs the server of
+# crates/server/examples/e2e.rs, and its account has no tasks.
+version: 3
+steps:
+  - launch: fr.chevro.dorure
+  # The first start on a CI machine is slow.
+  - await: { idle: true, timeout: 60000 }
+  # A launch keeps the account of the last run.
+  - when: { visible: { id: tab-browse } }
+    steps:
+      - tap: { id: tab-browse }
+      - tap: { id: browse-sign-out }
+      - tap: { id: sign-out-confirm }
+  - await: { visible: { id: login-server }, timeout: 60000 }
+  - type: { into: { id: login-server }, text: "{{var:SERVER ?? http://127.0.0.1:3000}}", clear: true, submit: false }
+  - type: { into: { id: login-email }, text: olive@example.com, clear: true, submit: false }
+  - type: { into: { id: login-password }, text: correct horse battery, clear: true, submit: false }
+  - tap: { id: login-submit }
+  # The system can offer to save the password, in a sheet over the app. On some simulators, Argent
+  # then fails each step that reads the app. Start the app again to drop the sheet. Until then,
+  # wait with this tool only, because it also reads the screen when another app is in front.
+  - tool: await-ui-element
+    args: { condition: hidden, selector: { identifier: login-server }, timeoutMs: 15000 }
+  - launch: fr.chevro.dorure
+  - await: { visible: { id: empty-today }, timeout: 60000 }
+  # Where the sheet stays after the new start, close it.
+  - await: { idle: true, stableFor: 2000, timeout: 15000 }
+  - when: { visible: { text: { equals: Not Now } } }
+    steps:
+      - tap: { text: { equals: Not Now } }
+      # Not `hidden`, because the sheet still takes the taps while it slides out.
+      - await: { idle: true }
+  - tap: { id: tab-inbox }
+  - await: { visible: { id: empty-inbox } }
+  - tap: { id: tab-upcoming }
+  - await: { visible: { id: empty-upcoming } }
+  - tap: { id: tab-browse }
+  - tap: { id: browse-sign-out }
+  - tap: { id: sign-out-confirm }
+  - await: { visible: { id: login-submit }, timeout: 15000 }

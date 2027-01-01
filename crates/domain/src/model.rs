@@ -335,6 +335,7 @@ pub struct AttachmentDownload {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct User {
     pub id: Uuid,
     pub email: String,

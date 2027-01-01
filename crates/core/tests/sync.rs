@@ -63,6 +63,8 @@ enum Fault {
     LatePull,
     /// Something in front of the server refuses everything, and not in the shape of the server.
     Proxy,
+    /// Something in front of the server asks for a sign-in of its own, on each path with this end.
+    Login(&'static str),
     /// A push gets an answer without results.
     NoResults,
     /// It takes one operation at a time, and none with the text "too big".
@@ -124,6 +126,10 @@ async fn intercept(
             next.run(request).await
         }
         Fault::Proxy => (StatusCode::BAD_REQUEST, "<h1>Bad request</h1>").into_response(),
+        Fault::Login(end) if request.uri().path().ends_with(end) => {
+            caught.send_modify(|count| *count += 1);
+            (StatusCode::UNAUTHORIZED, "<h1>Sign in</h1>").into_response()
+        }
         Fault::NoResults if is_push => r#"{"results": []}"#.into_response(),
         Fault::Small if is_push => {
             let (parts, body) = request.into_parts();
@@ -530,6 +536,7 @@ async fn a_dropped_sync_leaves_the_queue_and_the_lock_free(pool: PgPool) {
         done = device.sync() => panic!("{done:?}"),
         _ = server.caught.changed() => {}
     }
+    assert!(!device.is_offline());
     assert_eq!(device.pending_count(), Ok(1));
     server.set(Fault::None);
     within(10, device.sync()).await.unwrap();
@@ -747,6 +754,37 @@ async fn an_ended_token_stops_sync_and_keeps_the_queue(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn only_the_server_ends_a_session(pool: PgPool) {
+    let mut server = Server::new(pool).await;
+    let device = server.device(OLIVE).await;
+    let mut heard = hear(&device);
+    server.set(Fault::Login(""));
+    let failed = device.sync().await;
+    assert!(matches!(failed, Err(Error::Server { .. })), "{failed:?}");
+    let running = device.start();
+    // Everything, then only the socket.
+    for end in ["", "/ws"] {
+        server.set(Fault::Login(end));
+        let wanted = *server.caught.borrow() + 2;
+        device.wake();
+        within(10, server.caught.wait_for(|count| *count >= wanted))
+            .await
+            .unwrap();
+        assert!(!running.is_finished(), "{end}");
+    }
+    server.set(Fault::None);
+    device.add_task("Paint");
+    within(10, until(&mut heard, || device.pending_count() == Ok(0))).await;
+
+    sqlx::query("DELETE FROM tokens")
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    device.add_task("Clean");
+    assert_eq!(within(30, running).await.unwrap(), Err(Error::Unauthorized));
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
 async fn offline_keeps_the_queue(pool: PgPool) {
     let server = Server::new(pool).await;
     // Nothing listens there once the listener is dropped.
@@ -770,6 +808,64 @@ async fn offline_keeps_the_queue(pool: PgPool) {
     proxy.up.send_replace(true);
     device.sync().await.unwrap();
     assert_eq!(server.titles().await, ["Paint"]);
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn a_failed_sync_is_offline_until_a_good_one(pool: PgPool) {
+    let server = Server::new(pool).await;
+    let device = server.synced(OLIVE).await;
+    let mut heard = hear(&device);
+    let connection = Change {
+        connection: true,
+        ..Change::default()
+    };
+    assert!(!device.is_offline());
+
+    server.set(Fault::NoPull);
+    device.sync().await.unwrap_err();
+    assert!(device.is_offline());
+    assert_eq!(heard.try_recv().as_ref(), Ok(&connection));
+    device.sync().await.unwrap_err();
+    assert!(device.is_offline());
+    assert!(heard.try_recv().is_err());
+
+    server.set(Fault::None);
+    device.sync().await.unwrap();
+    assert!(!device.is_offline());
+    assert_eq!(heard.try_recv().as_ref(), Ok(&connection));
+    device.sync().await.unwrap();
+    assert!(heard.try_recv().is_err());
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn an_ended_token_or_a_broken_store_is_not_offline(pool: PgPool) {
+    let server = Server::new(pool).await;
+    let online = server.synced(OLIVE).await;
+    let offline = server.synced(OLIVE).await;
+    server.set(Fault::NoPull);
+    offline.sync().await.unwrap_err();
+    server.set(Fault::None);
+    sqlx::query("DELETE FROM tokens")
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    for (device, before) in [(online, false), (offline, true)] {
+        let mut heard = hear(&device);
+        assert_eq!(device.sync().await, Err(Error::Unauthorized));
+        assert_eq!(device.is_offline(), before);
+        assert!(!device.is_broken());
+        assert!(heard.try_recv().is_err());
+        rusqlite::Connection::open(device.folder.path().join("dorure.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE operations")
+            .unwrap();
+        let failed = device.sync().await;
+        assert!(matches!(failed, Err(Error::Storage { .. })), "{failed:?}");
+        assert_eq!(device.is_offline(), before);
+        assert!(device.is_broken());
+        assert!(heard.try_recv().unwrap().connection);
+        assert!(heard.try_recv().is_err());
+    }
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]
