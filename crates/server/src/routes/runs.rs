@@ -7,13 +7,13 @@ use dorure_domain::{
     Comment, Hlc, LinkKind, NewComment, NewQuestion, Payload, Run, RunState, RunView, Status, Task,
     TaskPatch, bot_eligible, run_follows,
 };
-use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use serde::Deserialize;
 use sqlx::{PgConnection, types::Json as Row};
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use super::{comments, payload, tasks};
+use super::{comments, payload, settings::zone, tasks};
 use crate::{
     AppState,
     auth::{Anyone, Robot, Scope},
@@ -25,8 +25,14 @@ use crate::{
 /// What `bot_eligible` needs of the task `t`.
 macro_rules! facts {
     () => {
-        "jsonb_build_object('status', t.status, 'start_date', t.start_date,
-            'start_time', t.start_time, 'predecessors', ARRAY(
+        // Without a start date, an occurrence starts on its due date. Otherwise a bot would close one
+        // after the other without end.
+        "jsonb_build_object('status', t.status, 'start_date', coalesce(t.start_date,
+                CASE WHEN t.series_id IS NOT NULL THEN t.due_date END),
+            'start_time', t.start_time, 'time_zone', (
+                SELECT u.time_zone FROM actors p JOIN users u ON u.id = p.user_id
+                WHERE p.workspace_id = t.workspace_id AND p.id = t.assignee_id
+            ), 'predecessors', ARRAY(
                 SELECT p.status FROM task_links l
                 JOIN tasks p ON p.workspace_id = l.workspace_id AND p.id = l.source_task_id
                 WHERE l.workspace_id = t.workspace_id AND l.target_task_id = t.id AND l.kind = $2
@@ -40,18 +46,19 @@ struct Facts {
     status: Status,
     start_date: Option<Date>,
     start_time: Option<Timestamp>,
+    /// The one of the assignee.
+    time_zone: String,
     predecessors: Vec<Status>,
 }
 
 impl Facts {
-    // ponytail: the day is the one in UTC. Use the time zone of the assignee once users have one.
     fn eligible(&self, bot: Uuid, now: Timestamp) -> bool {
         bot_eligible(
             Some(bot),
             self.status,
             self.start_date,
             self.start_time,
-            TimeZone::UTC.to_datetime(now).date(),
+            zone(&self.time_zone).to_datetime(now).date(),
             now,
             &self.predecessors,
         )

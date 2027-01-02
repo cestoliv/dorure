@@ -18,8 +18,10 @@ mod oauth;
 mod pages;
 mod payload;
 mod projects;
+pub(crate) mod reminders;
 pub(crate) mod runs;
 mod search;
+mod settings;
 mod sync;
 mod tasks;
 mod tokens;
@@ -46,6 +48,7 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(oauth::answer_device))
         .routes(routes!(invitations::create_server_invitation))
         .routes(routes!(tokens::get_me))
+        .routes(routes!(settings::get_settings, settings::update_settings))
         .routes(routes!(tokens::list_tokens, tokens::create_token))
         .routes(routes!(tokens::delete_token))
         .routes(routes!(

@@ -19,6 +19,12 @@ pub enum RuleError {
     OtherTaskMissing(CloseKind),
     #[error("the close reason {} does not take another task", .0.as_str())]
     OtherTaskUnexpected(CloseKind),
+    #[error("a recurring task needs a start date or a due date")]
+    RecurrenceWithoutDate,
+    #[error("this recurrence gives no date in the next 100 years")]
+    RecurrenceNever,
+    #[error("a task has at most 10 reminders, each at most 366 days before its date")]
+    Reminders,
 }
 
 impl RuleError {
@@ -29,6 +35,9 @@ impl RuleError {
             Self::CloseReasonOnOpenTask => "close_reason_on_open_task",
             Self::OtherTaskMissing(_) => "other_task_required",
             Self::OtherTaskUnexpected(_) => "other_task_unexpected",
+            Self::RecurrenceWithoutDate => "recurrence_needs_date",
+            Self::RecurrenceNever => "recurrence_never",
+            Self::Reminders => "invalid_reminders",
         }
     }
 }
@@ -58,6 +67,7 @@ impl CloseKind {
 impl Task {
     /// Sets the fields that need no look at other rows. Reopening clears the close reason.
     pub fn apply(&mut self, patch: TaskPatch) {
+        let had_due_time = self.due_time.is_some();
         macro_rules! set {
             ($($field:ident),*) => {$(
                 if let Some(value) = patch.$field {
@@ -80,6 +90,7 @@ impl Task {
         if patch.close_reason.is_some() || !self.status.is_closed() {
             self.close_reason = patch.close_reason;
         }
+        self.apply_schedule(patch.recurrence, patch.reminders, had_due_time);
     }
 }
 

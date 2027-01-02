@@ -124,6 +124,8 @@ pub struct Client {
     net: Net,
     offline: AtomicBool,
     broken: AtomicBool,
+    /// The one of the device, when the app told it.
+    time_zone: Mutex<Option<String>>,
     /// Held during a sync. Take it before the lock of the store.
     turn: tokio::sync::Mutex<()>,
     /// These tell the loop to sync, and keep one call for a loop that is busy.
@@ -154,6 +156,7 @@ impl Client {
             net,
             offline: AtomicBool::default(),
             broken: AtomicBool::default(),
+            time_zone: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             writes: Notify::new(),
             wakes: Notify::new(),

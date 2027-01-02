@@ -7,7 +7,7 @@ use jiff::{Timestamp, Unit, civil::Date};
 use uniffi::deps::anyhow::Context;
 use uuid::Uuid;
 
-use crate::model::iso_date;
+use crate::{RecurrenceRule, model::iso_date};
 
 type CivilDate = Date;
 
@@ -33,6 +33,14 @@ uniffi::custom_type!(Timestamp, SystemTime, {
     // then be cut to the microsecond before.
     try_lift: |time| Ok(Timestamp::try_from(time)?.round(Unit::Microsecond)?),
 });
+
+uniffi::custom_type!(
+    /// An RRULE of RFC 5545 that Dorure supports, without a DTSTART.
+    RecurrenceRule, String, {
+        lower: |rule| rule.to_string(),
+        try_lift: |text| Ok(text.parse()?),
+    }
+);
 
 #[cfg(test)]
 mod tests {

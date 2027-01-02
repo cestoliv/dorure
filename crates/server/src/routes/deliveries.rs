@@ -136,9 +136,11 @@ pub async fn redeliver(
     let mut run = runs::find(write.conn(), scope.workspace_id, run_id).await?;
     if delivery.status == DeliveryStatus::Pending {
         sqlx::query(
-            "UPDATE webhook_deliveries SET next_attempt_at = statement_timestamp() WHERE id = $1",
+            "UPDATE webhook_deliveries SET next_attempt_at = $2::timestamptz WHERE id = $1",
         )
         .bind(delivery_id)
+        // The worker compares it with its own clock, which can be behind the one of the database.
+        .bind(write.now.to_string())
         .execute(write.conn())
         .await?;
     } else if matches!(run.state, RunState::Delivered | RunState::Acknowledged) {

@@ -25,6 +25,7 @@ use uuid::Uuid;
 const OLIVE: &str = "olive@example.com";
 const BASIL: &str = "basil@example.com";
 const PASSWORD: &str = "correct horse battery";
+const ZONE: &str = "Asia/Tokyo";
 
 struct Server {
     app: App,
@@ -68,13 +69,37 @@ impl Server {
     /// Makes the account of Basil, and returns the link that it used up.
     async fn basil(&self) -> InvitationLink {
         let (invitation, _) = self.invite().await;
-        let user = sign_up(invitation.clone(), "Basil".into(), PASSWORD.into()).await;
+        let user = sign_up(
+            invitation.clone(),
+            "Basil".into(),
+            PASSWORD.into(),
+            ZONE.into(),
+        )
+        .await;
         assert_eq!(user.unwrap().email, BASIL);
         invitation
     }
 
     async fn sign_in(&self, password: &str) -> Result<Session, Error> {
         sign_in_at(&self.url, password).await
+    }
+
+    /// The zone of Basil on the server.
+    async fn zone(&self) -> String {
+        sqlx::query_scalar("SELECT time_zone FROM users WHERE email = $1")
+            .bind(BASIL)
+            .fetch_one(&self.app.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_zone(&self, name: &str) {
+        sqlx::query("UPDATE users SET time_zone = $2 WHERE email = $1")
+            .bind(BASIL)
+            .bind(name)
+            .execute(&self.app.pool)
+            .await
+            .unwrap();
     }
 
     async fn tokens(&self, email: &str) -> i64 {
@@ -125,6 +150,36 @@ async fn signs_in_and_opens_a_client(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn a_device_sends_each_new_time_zone_once(pool: PgPool) {
+    let server = Server::new(pool).await;
+    server.basil().await;
+    assert_eq!(server.zone().await, ZONE);
+    let session = server.sign_in(PASSWORD).await.ok().unwrap();
+    let (_, client, folder) = synced(session.clone()).await;
+    // Without one, the client sends nothing.
+    assert_eq!(server.zone().await, ZONE);
+    client.set_time_zone("Europe/Paris".into());
+    client.sync().await.unwrap();
+    assert_eq!(server.zone().await, "Europe/Paris");
+    // Another device moved since. This one did not, also after a restart.
+    server.set_zone("America/New_York").await;
+    client.sync().await.unwrap();
+    drop(client);
+    let path = folder.path().join("dorure.db").display().to_string();
+    let client = Client::open(path, session.server_url, session.token).unwrap();
+    client.set_time_zone("Europe/Paris".into());
+    client.sync().await.unwrap();
+    assert_eq!(server.zone().await, "America/New_York");
+    // A zone that the server does not know does not stop the sync.
+    client.set_time_zone("GMT+02:30".into());
+    assert_eq!(client.sync().await, Ok(()));
+    assert_eq!(server.zone().await, "America/New_York");
+    client.set_time_zone("Europe/Paris".into());
+    client.sync().await.unwrap();
+    assert_eq!(server.zone().await, "Europe/Paris");
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
 async fn a_wrong_password_is_refused(pool: PgPool) {
     let server = Server::new(pool).await;
     server.basil().await;
@@ -136,7 +191,7 @@ async fn a_wrong_password_is_refused(pool: PgPool) {
 async fn an_invitation_makes_an_account(pool: PgPool) {
     let server = Server::new(pool).await;
     let (invitation, workspace) = server.invite().await;
-    let user = sign_up(invitation, "Basil".into(), PASSWORD.into()).await;
+    let user = sign_up(invitation, "Basil".into(), PASSWORD.into(), ZONE.into()).await;
     let user = user.unwrap();
     assert_eq!((&*user.email, &*user.display_name), (BASIL, "Basil"));
     let session = server.sign_in(PASSWORD).await.ok().unwrap();
@@ -153,7 +208,7 @@ async fn an_unverified_address_is_refused(pool: PgPool) {
     let invitation = parse_invitation(said.lines().last().unwrap().into());
     let invitation = invitation.ok().unwrap();
     assert_eq!(invitation.server_url, server.url);
-    let user = sign_up(invitation, "Basil".into(), PASSWORD.into()).await;
+    let user = sign_up(invitation, "Basil".into(), PASSWORD.into(), ZONE.into()).await;
     assert!(!user.unwrap().email_verified);
     assert_eq!(
         refused(server.sign_in(PASSWORD).await),

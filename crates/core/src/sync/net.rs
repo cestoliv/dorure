@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use dorure_domain::{HlcTime, Notice, Pulled, Push, PushResult, Pushed, Rejection};
+use dorure_domain::{HlcTime, Notice, Pulled, Push, PushResult, Pushed, Rejection, SettingsPatch};
 use futures_util::{FutureExt, StreamExt};
 use reqwest::{
     RequestBuilder, StatusCode, Url,
@@ -229,6 +229,26 @@ impl Net {
         self.post("sign-out", &()).await
     }
 
+    async fn set_time_zone(&self, time_zone: String) -> Result<(), Error> {
+        let patch = SettingsPatch {
+            time_zone: Some(time_zone),
+        };
+        let request = self
+            .http()
+            .patch(self.endpoint(["me", "settings"]))
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&patch)?);
+        let (status, body) = self.send(request).await?;
+        // A device can have a zone that the server does not know, such as `GMT+02:30` on Android. The
+        // server keeps the last one, because no sync would work when this failed.
+        let unknown = refusal(body.as_ref()).is_some_and(|found| found.code == "invalid_time_zone");
+        if status.is_success() || unknown {
+            Ok(())
+        } else {
+            Err(failure(status, body.as_ref()))
+        }
+    }
+
     /// The inner error says that the server does not take this batch, now or later.
     async fn push(&self, push: &Push) -> Result<Result<Pushed, Rejection>, Error> {
         let request = self
@@ -342,6 +362,14 @@ impl Client {
 impl Client {
     /// Only the holder of the turn calls it.
     async fn exchange(&self) -> Result<(), Error> {
+        // Before the push, because the server uses it for the next occurrence of a closed task.
+        let time_zone = lock(&self.time_zone).clone();
+        if let Some(name) = time_zone
+            && self.store().sent_time_zone()?.as_ref() != Some(&name)
+        {
+            self.net.set_time_zone(name.clone()).await?;
+            self.store().set_sent_time_zone(&name)?;
+        }
         self.push().await?;
         let cursor = self.store().cursor()?;
         let start = Instant::now();
@@ -433,6 +461,16 @@ impl Client {
     /// starts as usual.
     pub fn stop(&self) {
         self.stops.send_replace(());
+    }
+
+    /// Gives the IANA name of the time zone of the device, such as `Europe/Paris`. Call it after `open`,
+    /// and when the app comes to the front. The next sync sends it, once for each new zone. So the
+    /// zone of the person follows the device that moved last.
+    pub fn set_time_zone(&self, name: String) {
+        let changed = lock(&self.time_zone).replace(name.clone()) != Some(name);
+        if changed {
+            self.writes.notify_one();
+        }
     }
 
     /// Makes `run` start over at once with new connections. Call it when the network is back or

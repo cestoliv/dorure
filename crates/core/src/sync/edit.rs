@@ -2,7 +2,8 @@
 
 use dorure_domain::{
     CloseReason, Command, CommentPatch, EntityKind, LabelPatch, NewComment, NewLabel, NewLink,
-    NewProject, NewTask, Project, ProjectPatch, Status, Task, TaskLink, TaskPatch, order_key,
+    NewProject, NewTask, Project, ProjectPatch, Recurrence, Reminder, Status, Task, TaskLink,
+    TaskPatch, order_key,
 };
 use jiff::{Timestamp, civil::Date};
 use uuid::Uuid;
@@ -35,6 +36,10 @@ pub enum TaskEdit {
         date: Option<Date>,
         time: Option<Timestamp>,
     },
+    /// It needs a start date or a due date. To take the last date away, end the recurrence first.
+    Recurrence(Option<Recurrence>),
+    /// All of them, at most 10.
+    Reminders(Vec<Reminder>),
     Status {
         status: Status,
         close_reason: Option<CloseReason>,
@@ -124,6 +129,8 @@ impl Write<'_> {
             TaskEdit::Due { date, time } => {
                 (patch.due_date, patch.due_time) = (Some(date), Some(time));
             }
+            TaskEdit::Recurrence(recurrence) => patch.recurrence = Some(recurrence),
+            TaskEdit::Reminders(reminders) => patch.reminders = Some(reminders),
             TaskEdit::Status {
                 status,
                 close_reason,

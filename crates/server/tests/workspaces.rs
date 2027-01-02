@@ -36,7 +36,8 @@ async fn invite(app: &App, workspace: &str, from: &str, body: Value) -> (StatusC
 }
 
 async fn sign_up(app: &App, token: &str) -> (StatusCode, Value) {
-    let body = json!({"token": token, "display_name": "Basil", "password": PASSWORD});
+    let body =
+        json!({"token": token, "display_name": "Basil", "password": PASSWORD, "time_zone": "UTC"});
     app.send("POST", "/v1/auth/sign-up", None, Some(body)).await
 }
 

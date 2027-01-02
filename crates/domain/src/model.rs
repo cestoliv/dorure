@@ -10,6 +10,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::RecurrenceRule;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -247,6 +249,60 @@ pub struct CloseReason {
     pub other_task_id: Option<Uuid>,
 }
 
+/// One of the two dates of a task, with its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+// In the order of their names, which is the order of the rows in Postgres.
+pub enum TaskDate {
+    Due,
+    Start,
+}
+
+impl TaskDate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Due => "due",
+            Self::Start => "start",
+        }
+    }
+}
+
+/// How a task repeats. When it closes, the server makes the next occurrence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct Recurrence {
+    /// An RRULE value (RFC 5545), without a DTSTART: FREQ with INTERVAL, BYDAY, BYMONTHDAY and
+    /// BYMONTH.
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
+    pub rule: RecurrenceRule,
+    /// "every!": count from the close date.
+    #[serde(default)]
+    pub from_completion: bool,
+    /// The date that the rule gives. The other one keeps its distance. By default the start, and the
+    /// due date of a task without a start.
+    pub drives: Option<TaskDate>,
+    /// The DTSTART, by default that date as it is when the recurrence is written. INTERVAL counts
+    /// from it, and it holds the day of a rule that names none. So a later change of the date moves
+    /// one occurrence. To move the series, write the recurrence again without an anchor.
+    #[serde(default, deserialize_with = "plain_date")]
+    pub anchor: Option<Date>,
+}
+
+/// It fires once for each date. An all-day date counts from 9:00 in the time zone of the assignee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct Reminder {
+    pub relative_to: TaskDate,
+    /// From 0 to 527040, which is 366 days.
+    pub minutes_before: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -290,6 +346,10 @@ pub struct Task {
     pub start_time: Option<Timestamp>,
     pub due_date: Option<Date>,
     pub due_time: Option<Timestamp>,
+    pub recurrence: Option<Recurrence>,
+    /// The same for all the occurrences of a series. The server sets it.
+    pub series_id: Option<Uuid>,
+    pub reminders: Vec<Reminder>,
     pub status: Status,
     pub close_reason: Option<CloseReason>,
     pub closed_at: Option<Timestamp>,
@@ -403,6 +463,27 @@ pub struct User {
     /// A server admin, who can invite to the server.
     pub is_admin: bool,
     pub email_verified: bool,
+}
+
+/// What a person chose for themselves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Settings {
+    /// An IANA name, such as `Europe/Paris`. It decides when a day starts.
+    pub time_zone: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct SettingsPatch {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub time_zone: Option<String>,
 }
 
 /// A person in a workspace.
@@ -711,6 +792,8 @@ pub struct SignUp {
     pub token: String,
     pub display_name: String,
     pub password: String,
+    /// An IANA name, such as `Europe/Paris`. It decides when a day starts.
+    pub time_zone: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -912,6 +995,10 @@ pub struct NewTask {
     pub due_date: Option<Date>,
     #[serde(default, deserialize_with = "stored_time")]
     pub due_time: Option<Timestamp>,
+    /// It needs a start date or a due date.
+    pub recurrence: Option<Recurrence>,
+    /// At most 10. Without them, a task with a due time gets one at that time.
+    pub reminders: Option<Vec<Reminder>>,
     #[serde(default)]
     pub status: Status,
     pub close_reason: Option<CloseReason>,
@@ -984,6 +1071,21 @@ pub struct TaskPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub due_time: Option<Option<Timestamp>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// Null ends the series with this occurrence.
+    pub recurrence: Option<Option<Recurrence>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    /// All the reminders, at most 10.
+    pub reminders: Option<Vec<Reminder>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1188,6 +1290,8 @@ mod tests {
             LinkKind::NextToStart => "next_to_start",
             LinkKind::ImplementedBy => "implemented_by",
             LinkKind::SupersededBy => "superseded_by",
+            TaskDate::Due => "due",
+            TaskDate::Start => "start",
             WorkspaceKind::Personal => "personal",
             WorkspaceKind::Shared => "shared",
             Role::Owner => "owner",
@@ -1241,7 +1345,7 @@ mod tests {
     fn patch_null_clears_every_nullable_field() {
         let body = json!({
             "project_id": null, "parent_task_id": null, "start_date": null, "start_time": null,
-            "due_date": null, "due_time": null, "delegate_id": null,
+            "due_date": null, "due_time": null, "recurrence": null, "delegate_id": null,
         });
         let patch: TaskPatch = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(patch.project_id, Some(None));
@@ -1250,6 +1354,7 @@ mod tests {
         assert_eq!(patch.start_time, Some(None));
         assert_eq!(patch.due_date, Some(None));
         assert_eq!(patch.due_time, Some(None));
+        assert_eq!(patch.recurrence, Some(None));
         assert_eq!(patch.delegate_id, Some(None));
         assert_eq!(serde_json::to_value(patch).unwrap(), body);
 
@@ -1276,6 +1381,7 @@ mod tests {
             "close_reason",
             "assignee_id",
             "label_ids",
+            "reminders",
             "position",
         ] {
             assert!(refuses::<TaskPatch>(json!({ field: null })), "{field}");
@@ -1287,6 +1393,7 @@ mod tests {
             assert!(refuses::<LabelPatch>(json!({ field: null })), "{field}");
         }
         assert!(refuses::<WorkspacePatch>(json!({ "name": null })));
+        assert!(refuses::<SettingsPatch>(json!({ "time_zone": null })));
         for field in ["name", "ack_timeout_minutes", "max_concurrent_runs"] {
             assert!(refuses::<BotPatch>(json!({ field: null })), "{field}");
         }
@@ -1368,7 +1475,7 @@ mod tests {
         let row = json!({
             "id": id, "workspace_id": id, "project_id": id, "title": "Buy milk",
             "description_md": "", "priority": 1, "start_date": "2026-12-31",
-            "start_time": "2026-12-31T09:00:00.123456+00:00", "status": "todo",
+            "start_time": "2026-12-31T09:00:00.123456+00:00", "status": "todo", "reminders": [],
             "assignee_id": id, "label_ids": [id], "position": "80", "created_by": id,
             "created_at": "2026-03-01T08:00:00.123456+00:00",
             "updated_at": "2026-03-01T08:00:00.123456+00:00",

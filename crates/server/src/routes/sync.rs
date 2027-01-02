@@ -160,7 +160,7 @@ async fn run(write: &mut Write, scope: &Scope, command: Command) -> Result<(), E
         }
         Command::DeleteProject { id } => unless_gone(projects::delete(write, scope, id).await)?,
         Command::CreateTask { id, fields } => {
-            tasks::create(write, scope, Some(id), fields).await?;
+            tasks::create(write, scope, Some(id), fields, None).await?;
         }
         Command::UpdateTask { id, fields } => {
             tasks::update(write, scope, id, fields).await?;

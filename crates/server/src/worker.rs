@@ -1,6 +1,6 @@
-//! What happens to runs without a request: they take a slot, go out by webhook, and fail.
+//! What happens without a request: reminders fire, and runs start, go out by webhook, and fail.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use dorure_domain::{Attempt, DeliveryStatus, Run, RunState};
 use jiff::{SignedDuration, Timestamp};
@@ -13,7 +13,7 @@ use crate::{
     AppState,
     db::Write,
     error::Error,
-    routes::{payload, runs},
+    routes::{payload, reminders, runs},
     webhook,
 };
 
@@ -47,6 +47,7 @@ pub async fn run(state: AppState) {
 pub async fn tick(state: &AppState, now: Timestamp) -> Result<(), Error> {
     expire(state, now).await?;
     start(state, now).await?;
+    remind(state, now).await?;
     dispatch(state, now).await?;
     send_due(state, now).await?;
     sqlx::query(
@@ -115,6 +116,35 @@ async fn start(state: &AppState, now: Timestamp) -> Result<(), Error> {
         skip("start the tasks of the workspace", id, settled.await);
     }
     Ok(())
+}
+
+/// Fires the reminders whose moment has come.
+async fn remind(state: &AppState, now: Timestamp) -> Result<(), Error> {
+    let mut db = state.pool.acquire().await?;
+    let due = reminders::due(&mut db, None, None, now).await?;
+    drop(db);
+    let workspaces: BTreeSet<Uuid> = due.iter().map(|due| due.workspace_id).collect();
+    for id in workspaces {
+        skip(
+            "remind in the workspace",
+            id,
+            remind_in(state, id, now).await,
+        );
+    }
+    Ok(())
+}
+
+async fn remind_in(state: &AppState, workspace_id: Uuid, now: Timestamp) -> Result<(), Error> {
+    let mut write = Write::system(state, workspace_id, now).await?;
+    // Another worker can have fired some before the lock.
+    let due = reminders::due(write.conn(), Some(workspace_id), None, now).await?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    for due in &due {
+        reminders::fire(&mut write, due).await?;
+    }
+    write.commit().await
 }
 
 /// Gives the free slots of the bots with a webhook to their oldest runs, and queues a delivery for

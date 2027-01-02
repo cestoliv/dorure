@@ -20,6 +20,7 @@ import fr.chevro.dorure.core.join as coreJoin
 import fr.chevro.dorure.core.signIn as coreSignIn
 import fr.chevro.dorure.core.signUp as coreSignUp
 import java.io.File
+import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -177,7 +178,9 @@ class Account(private val context: Context, private val name: String = "account"
     }
 
     fun signUp(invitation: InvitationLink, displayName: String, password: String) = attempt {
-        val user = withContext(Dispatchers.IO) { coreSignUp(invitation, displayName, password) }
+        val user = withContext(Dispatchers.IO) {
+            coreSignUp(invitation, displayName, password, TimeZone.getDefault().id)
+        }
         // The invitation is used up now. If the sign-in fails, the other screen has all it needs.
         remember(invitation.serverUrl, user.email)
         this.invitation = null
@@ -229,6 +232,8 @@ class Account(private val context: Context, private val name: String = "account"
 
     /** Keeps the store up to date until the caller cancels it or the session ends. */
     suspend fun sync(open: Open) {
+        // The screen calls this again each time the app comes to the front.
+        open.client.setTimeZone(TimeZone.getDefault().id)
         val network = context.getSystemService(ConnectivityManager::class.java)
         // Android calls it at once when there is a network, which also covers a return to the app.
         val callback = object : ConnectivityManager.NetworkCallback() {

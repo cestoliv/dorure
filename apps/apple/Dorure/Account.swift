@@ -130,7 +130,8 @@ final class Account {
   /// has to say why, because the invitation works once.
   func signUp(_ invitation: InvitationLink, name: String, password: String) async throws {
     let user = try await DorureCore.signUp(
-      invitation: invitation, displayName: name, password: password)
+      invitation: invitation, displayName: name, password: password,
+      timeZone: TimeZone.autoupdatingCurrent.identifier)
     server = invitation.serverUrl
     email = user.email
     do {

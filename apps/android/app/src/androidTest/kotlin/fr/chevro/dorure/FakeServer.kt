@@ -85,6 +85,8 @@ class FakeServer : AutoCloseable {
 
         !isSessionLive -> 401 to """{"code":"unauthorized","message":"sign in to continue"}"""
 
+        path == "/v1/me/settings" -> 200 to """{"time_zone":"UTC"}"""
+
         path == "/v1/auth/accept-invitation" -> 200 to WORKSPACE
 
         path == "/v1/sync/pull" && answersPulls ->

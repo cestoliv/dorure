@@ -4,11 +4,13 @@
 mod bindings;
 mod model;
 mod order;
+mod recurrence;
 mod rules;
 mod sync;
 
 pub use model::*;
 pub use order::*;
+pub use recurrence::*;
 pub use rules::*;
 pub use sync::*;
 

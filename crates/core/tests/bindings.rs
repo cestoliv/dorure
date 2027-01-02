@@ -51,7 +51,7 @@ fn types(code: &str) -> Vec<&str> {
 }
 
 /// All that `Client` exports, except its constructor. Kotlin and Swift write the names the same way.
-const METHODS: [&str; 38] = [
+const METHODS: [&str; 39] = [
     "bots",
     "comments",
     "createComment",
@@ -81,6 +81,7 @@ const METHODS: [&str; 38] = [
     "rejections",
     "run",
     "search",
+    "setTimeZone",
     "signOut",
     "stop",
     "subscribe",
@@ -184,7 +185,8 @@ fn the_apps_get_the_names_they_use() {
         "func isOffline() -> Bool",
         "func parseInvitation(link: String)throws",
         "func signIn(serverUrl: String, email: String, password: String, deviceName: String)async throws",
-        "func signUp(invitation: InvitationLink, displayName: String, password: String)async throws",
+        "func signUp(invitation: InvitationLink, displayName: String, password: String, timeZone: String)async throws",
+        "func setTimeZone(name: String)",
         "func join(invitation: InvitationLink, email: String, password: String, deviceName: String)async throws",
         "func forgotPassword(serverUrl: String, email: String)async throws",
         "func parseQuickAdd(input: String, context: QuickAddContext)throws",
@@ -200,7 +202,8 @@ fn the_apps_get_the_names_they_use() {
         "fun isOffline(): kotlin.Boolean",
         "fun parseInvitation(link: kotlin.String)",
         "suspend fun signIn(serverUrl: kotlin.String, email: kotlin.String, password: kotlin.String, deviceName: kotlin.String)",
-        "suspend fun signUp(invitation: InvitationLink, displayName: kotlin.String, password: kotlin.String)",
+        "fun setTimeZone(name: kotlin.String)",
+        "suspend fun signUp(invitation: InvitationLink, displayName: kotlin.String, password: kotlin.String, timeZone: kotlin.String)",
         "suspend fun join(invitation: InvitationLink, email: kotlin.String, password: kotlin.String, deviceName: kotlin.String)",
         "suspend fun forgotPassword(serverUrl: kotlin.String, email: kotlin.String)",
         "fun parseQuickAdd(input: kotlin.String, context: QuickAddContext)",

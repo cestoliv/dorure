@@ -5,8 +5,8 @@ use std::{
 
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{
-    LinkKind, NewLink, NewTask, Status, Task, TaskPatch, TaskView, check_close, check_transition,
-    creates_cycle, out_of_scope_labels,
+    LinkKind, NewLink, NewTask, Status, Task, TaskDate, TaskPatch, TaskView, check_close,
+    check_schedule, check_transition, creates_cycle, out_of_scope_labels,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -14,7 +14,7 @@ use sqlx::{PgConnection, PgExecutor, types::Json as Row};
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use super::{closing, labels, links, projects, runs};
+use super::{closing, labels, links, projects, reminders, runs};
 use crate::{
     AppState,
     auth::{Anyone, Person, Scope},
@@ -46,7 +46,13 @@ macro_rules! select {
     () => {
         "SELECT to_jsonb(r) FROM (
             SELECT id, workspace_id, project_id, parent_task_id, title, description_md, priority,
-                start_date, start_time, due_date, due_time, status,
+                start_date, start_time, due_date, due_time, recurrence, series_id,
+                (
+                    SELECT coalesce(jsonb_agg(jsonb_build_object('relative_to', m.relative_to,
+                        'minutes_before', m.minutes_before
+                    ) ORDER BY m.relative_to, m.minutes_before), '[]')
+                    FROM task_reminders m WHERE m.workspace_id = $1 AND m.task_id = tasks.id
+                ) AS reminders, status,
                 CASE WHEN close_kind IS NOT NULL THEN jsonb_build_object('kind', close_kind,
                     'url', close_url, 'note', close_note, 'other_task_id', close_task_id
                 ) END AS close_reason,
@@ -70,7 +76,7 @@ macro_rules! sent {
         "jsonb_to_record($3) AS sent (
             project_id uuid, parent_task_id uuid, title text, description_md text,
             priority smallint, start_date date, start_time timestamptz, due_date date,
-            due_time timestamptz, status text, close_reason jsonb, assignee_id uuid,
+            due_time timestamptz, recurrence jsonb, series_id uuid, status text, close_reason jsonb, assignee_id uuid,
             delegate_id uuid, position text
         )"
     };
@@ -377,14 +383,20 @@ pub async fn list_tasks(
     Ok(Json(views(&mut db, &scope, tasks).await?))
 }
 
+/// `series` is the one that the task goes on with.
 pub(super) async fn create(
     write: &mut Write,
     scope: &Scope,
     id: Option<Uuid>,
     mut new: NewTask,
+    series: Option<Uuid>,
 ) -> Result<Task, Error> {
     check_transition(Status::Draft, new.status)?;
     check_close(new.status, new.close_reason.as_ref())?;
+    new.settle();
+    let reminders = new.reminders.take().unwrap_or_default();
+    let recurrence = new.recurrence.as_ref();
+    check_schedule(new.start_date, new.due_date, recurrence, &reminders)?;
     let parent = new.parent_task_id;
     let project = home(write, scope, new.project_id.map(Some), parent).await?;
     let other = closing::other_task(new.close_reason.as_ref());
@@ -404,14 +416,15 @@ pub(super) async fn create(
         "INSERT INTO tasks (id, workspace_id, created_by, project_id, parent_task_id, title,
             description_md, priority, start_date, start_time, due_date, due_time, status,
             close_kind, close_url, close_note, close_task_id, closed_at, closed_by,
-            assignee_id, delegate_id, position)
+            assignee_id, delegate_id, position, recurrence, series_id)
          SELECT coalesce($4, uuidv7()), $1, $2, project_id, parent_task_id, title,
             description_md, priority, start_date, start_time, due_date, due_time, status,
             close_reason->>'kind', close_reason->>'url', close_reason->>'note',
             (close_reason->>'other_task_id')::uuid,
             CASE WHEN close_reason IS NOT NULL THEN statement_timestamp() END,
             CASE WHEN close_reason IS NOT NULL THEN $2 END,
-            assignee_id, delegate_id, position
+            assignee_id, delegate_id, position, recurrence,
+            CASE WHEN recurrence IS NOT NULL THEN coalesce($5, uuidv7()) END
          FROM ",
         sent!(),
         " RETURNING id"
@@ -420,14 +433,20 @@ pub(super) async fn create(
     .bind(scope.actor_id)
     .bind(Row(&new))
     .bind(id)
+    .bind(series)
     .fetch_one(write.conn())
     .await?;
     labels::set_on_task(write, scope, id, &new.label_ids).await?;
+    reminders::set(write, scope, id, &reminders).await?;
     let task = find(write.conn(), scope, id).await?;
     write
         .event("task", id, "created", None::<&Task>, Some(&task))
         .await?;
+    reminders::skip_past(write, &task).await?;
     closing::move_link(write, scope, id, None, other).await?;
+    if task.status.is_closed() {
+        closing::continue_series(write, scope, &task).await?;
+    }
     Ok(task)
 }
 
@@ -451,7 +470,7 @@ pub async fn create_task(
         new.assignee_id.get_or_insert(parent.assignee_id);
         check_start(&new)?;
     }
-    let task = create(&mut write, &scope, None, new).await?;
+    let task = create(&mut write, &scope, None, new, None).await?;
     let view = view(write.conn(), &scope, task).await?;
     write.commit().await?;
     Ok((StatusCode::CREATED, Json(view)))
@@ -486,7 +505,7 @@ pub async fn create_follow_up(
     if new.status == Status::Todo && !source.status.is_closed() {
         new.status = Status::Draft;
     }
-    let task = create(&mut write, &scope, None, new).await?;
+    let task = create(&mut write, &scope, None, new, None).await?;
     let link = NewLink {
         kind: LinkKind::NextToStart,
         target_task_id: task.id,
@@ -608,8 +627,18 @@ pub(super) async fn update(
     if let Some(other) = other.filter(|_| other != old_other) {
         referenced_task(write.conn(), scope, other).await?;
     }
+    check_schedule(
+        wanted.start_date,
+        wanted.due_date,
+        wanted.recurrence.as_ref(),
+        &wanted.reminders,
+    )?;
     if wanted == before {
         return Ok(before);
+    }
+    let reopens = before.status.is_closed() && !wanted.status.is_closed();
+    if reopens {
+        closing::rejoin_series(write, scope, &before, &mut wanted).await?;
     }
 
     let subtasks = relocate(write, scope, &wanted).await?;
@@ -625,6 +654,8 @@ pub(super) async fn update(
                 THEN coalesce(closed_at, statement_timestamp()) END,
             closed_by = CASE WHEN close_reason IS NOT NULL THEN coalesce(closed_by, $4) END,
             assignee_id = sent.assignee_id, delegate_id = sent.delegate_id,
+            recurrence = sent.recurrence, series_id = coalesce(sent.series_id,
+                CASE WHEN sent.recurrence IS NOT NULL THEN uuidv7() END),
             updated_at = statement_timestamp()
          FROM ",
         sent!(),
@@ -636,12 +667,20 @@ pub(super) async fn update(
     .bind(scope.actor_id)
     .execute(write.conn())
     .await?;
+    if wanted.reminders != before.reminders {
+        reminders::set(write, scope, id, &wanted.reminders).await?;
+    }
     let after = find(write.conn(), scope, id).await?;
     write
         .event("task", id, "updated", Some(&before), Some(&after))
         .await?;
     if after.status.is_closed() && !before.status.is_closed() {
         closing::start_follow_ups(write, scope, id).await?;
+        closing::continue_series(write, scope, &after).await?;
+    }
+    let dates = |task: &Task| [TaskDate::Due, TaskDate::Start].map(|which| task.date(which));
+    if reopens || dates(&after) != dates(&before) || after.reminders != before.reminders {
+        reminders::skip_past(write, &after).await?;
     }
     let old = json!({"project_id": before.project_id});
     let new = json!({"project_id": after.project_id});
@@ -654,7 +693,8 @@ pub(super) async fn update(
     Ok(after)
 }
 
-/// Closing a task starts its follow-ups. A task takes its subtasks along to another project. A bot can
+/// Closing a task starts its follow-ups, and makes the next occurrence when it repeats. Opening it again
+/// deletes that occurrence when nobody touched it, or takes the task out of the series. A task takes its subtasks along to another project. A bot can
 /// only set In progress or Error and close, on a task it is the delegate of or made.
 #[utoipa::path(patch, path = "/v1/workspaces/{workspace_id}/tasks/{task_id}",
     params(("workspace_id" = Uuid, Path), ("task_id" = Uuid, Path)),

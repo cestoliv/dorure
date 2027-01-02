@@ -233,6 +233,8 @@ fn new_task(title: &str) -> NewTask {
         start_time: None,
         due_date: None,
         due_time: None,
+        recurrence: None,
+        reminders: None,
         status: Status::Todo,
         close_reason: None,
         assignee_id: None,
@@ -282,6 +284,9 @@ fn server_task(id: u128, title: &str) -> Task {
         start_time: None,
         due_date: None,
         due_time: None,
+        recurrence: None,
+        series_id: None,
+        reminders: vec![],
         status: Status::Todo,
         close_reason: None,
         closed_at: None,
@@ -1508,21 +1513,27 @@ fn a_store_from_before_the_bot_settings_opens() {
         INSERT INTO meta VALUES ('cursor', 'old');
         INSERT INTO entities (kind, id, workspace_id, base, view, dirty) VALUES
             ('bot', 'a', 'w', '{"name": "Robot"}', '{"name": "Robot"}', 0),
+            ('task', 'c', 'w', '{"title": "Old"}', '{"title": "New"}', 1),
             ('label', 'b', 'w', '{}', '{}', 0);"#,
     )
     .unwrap();
     open(&folder);
     let left: String = old
-        .query_row("SELECT group_concat(kind) FROM entities", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT group_concat(kind || view) FROM entities ORDER BY id",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     let cursor: String = old
         .query_row("SELECT value FROM meta WHERE key = 'cursor'", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert_eq!((left.as_str(), cursor.as_str()), ("label", ""));
+    assert_eq!(
+        (left.as_str(), cursor.as_str()),
+        (r#"task{"title":"New","reminders":[]},label{}"#, "")
+    );
 }
 
 #[test]

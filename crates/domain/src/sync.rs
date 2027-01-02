@@ -23,6 +23,14 @@ pub struct InvalidClock;
 #[cfg_attr(feature = "openapi", derive(ToSchema), schema(value_type = String))]
 pub struct HlcTime(pub u64);
 
+impl HlcTime {
+    /// When a device made a change, for the times that the server sets later.
+    pub fn moment(self) -> Timestamp {
+        let millis = i64::try_from(self.0 >> 16).unwrap_or(i64::MAX);
+        Timestamp::from_millisecond(millis).unwrap_or(Timestamp::MAX)
+    }
+}
+
 impl fmt::Display for HlcTime {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{:016x}", self.0)
@@ -356,6 +364,9 @@ mod tests {
             "title": "Buy milk", "project_id": id, "parent_task_id": null,
             "description_md": null, "priority": 1, "start_date": "2026-03-01",
             "start_time": "2026-03-01T08:00:00Z", "due_date": null, "due_time": null,
+            "recurrence": {"rule": "FREQ=DAILY", "from_completion": true, "drives": "start",
+                "anchor": "2026-03-01"},
+            "reminders": [{"relative_to": "start", "minutes_before": 5}],
             "status": "done", "close_reason": {
                 "kind": "completed", "url": null, "note": null, "other_task_id": null,
             },
