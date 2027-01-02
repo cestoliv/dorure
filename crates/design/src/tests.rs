@@ -136,10 +136,9 @@ fn a_bad_emoji_line_is_an_error() {
 
 #[test]
 fn the_notices_lose_their_markdown_and_keep_their_text() {
-    let markdown =
-        "# Title\n\n## Icons\n\n`a.json` holds\nicons.\n\n```text\nMIT License\n\nCopyright\n```\n";
+    let markdown = "# Title\n\n## Icons\n\n`a.json` holds\nicons.\n\n```text\n  # MIT\n  \n## 1. `As\n   is`\n```\n";
     assert_eq!(
         plain_text(markdown),
-        "Icons\n\na.json holds icons.\n\nMIT License\n\nCopyright\n"
+        "Icons\n\na.json holds icons.\n\n# MIT\n\n## 1. `As is`\n"
     );
 }

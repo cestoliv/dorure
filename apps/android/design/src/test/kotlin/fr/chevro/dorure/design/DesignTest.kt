@@ -51,5 +51,7 @@ class DesignTest {
     fun `has the licences`() {
         assertTrue("Copyright (c) 2023 Phosphor Icons" in thirdPartyLicences)
         assertTrue("Copyright (c) 2017-2019 Miles Johnson" in thirdPartyLicences)
+        assertTrue("JNA" in thirdPartyLicences)
+        assertTrue("Used by reqwest" in thirdPartyLicences)
     }
 }

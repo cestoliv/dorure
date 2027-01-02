@@ -135,6 +135,7 @@ Gradle builds the Rust core for Kotlin by itself.
   the name of its colour (`cobalt`). Never rename or remove one. An app that does not know
   a name shows a fallback.
 - To add an icon, follow "Icons" in `design/README.md`.
+- After a change of `Cargo.lock` or a new library in an app, follow "Licences" there.
 
 ### Flows
 
@@ -357,10 +358,15 @@ any running one without it, also a phone.
 
 ### Distribution
 
-- No app store. Every release goes to GitHub Releases.
-- iOS: a signed development or ad hoc build.
+- No app store. Every release goes to GitHub Releases, except the iOS app. A tag `v<version>`
+  makes it, and `RELEASING.md` has the steps. The version comes from `Cargo.toml` only.
+- The installed apps look at the latest release of GitHub, so one release has the files of
+  them all, and it appears only when it is complete. Never rename `appcast.xml`.
+- iOS: a signed build that the owner makes on their Mac, without an update check. It never goes to a
+  release or an artifact, because it names their devices and the repo is public.
 - macOS: a signed, notarized DMG with Sparkle 2.
-- Android: a signed APK with an update check.
+- Android: a signed APK. When it starts, but not on a return to it, the app looks for a
+  newer release and offers to install it.
 - CLI: cargo-dist and axoupdater.
 
 ### Design

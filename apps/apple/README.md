@@ -78,6 +78,8 @@ It writes `target/ios/Dorure.ipa` with a development signature. With `--ad-hoc`,
 distribution signature. Add the Apple account of the team to Xcode first, and register your devices.
 The script can create the app id, the certificate and the profile at Apple.
 
+`build-mac.sh` builds the DMG for macOS. [RELEASING.md](../../RELEASING.md) has more about both.
+
 ## Rules
 
 - Write `Color.dorure.accent`, because `.dorure.accent` does not compile in `foregroundStyle`.

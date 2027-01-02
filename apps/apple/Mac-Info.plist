@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Sparkle reads them. Xcode adds the other keys, from project.yml. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/cestoliv/dorure/releases/latest/download/appcast.xml</string>
+	<!-- An installed app takes only updates with this key. Never change it. -->
+	<key>SUPublicEDKey</key>
+	<string>jqUXjqR27g3jE2omOIqbxLFMi8kB2ayhvlvylTVbH3E=</string>
+	<!-- Else Sparkle asks the person first. -->
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+</dict>
+</plist>

@@ -20,7 +20,10 @@ struct DorureApp: App {
       // One window, because the whole app is one account.
       Window("Dorure", id: "main") { RootView(account: account) }
         .defaultSize(width: 980, height: 640)
-        .commands { GoCommands() }
+        .commands {
+          UpdateCommands()
+          GoCommands()
+        }
     #else
       WindowGroup { RootView(account: account) }
     #endif

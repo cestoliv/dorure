@@ -1,6 +1,11 @@
 /target/
 .DS_Store
 .env
+# The keys of the releases, which RELEASING.md makes here.
+*.p12
+*.keystore
+*.mobileprovision
+/sparkle.key
 # apps/apple: made by build-core.sh, xcodegen and SwiftPM.
 /apps/apple/Dorure.xcodeproj/
 /apps/apple/DorureKit/.build/

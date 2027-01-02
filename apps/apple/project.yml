@@ -9,6 +9,10 @@ options:
 packages:
   DorureKit:
     path: DorureKit
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    # design/THIRD-PARTY.md names it too.
+    exactVersion: 2.11.2
 targets:
   Dorure:
     type: application
@@ -18,9 +22,12 @@ targets:
     dependencies:
       - package: DorureKit
         products: [DorureCore, DorureDesign]
+      - package: Sparkle
+        destinationFilters: [macOS]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: fr.chevro.dorure
+        # For a release, build-mac.sh and build-ios.sh set both from Cargo.toml.
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 1
         SWIFT_VERSION: 6.0
@@ -29,7 +36,10 @@ targets:
         ARCHS: arm64
         # Without a team, a Mac runs a build with an ad hoc signature.
         "CODE_SIGN_IDENTITY[sdk=macosx*]": "-"
+        # Xcode uses the folder of iOS for an app of both systems, and the Mac then finds no Sparkle.
+        "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "$(inherited) @executable_path/../Frameworks"
         GENERATE_INFOPLIST_FILE: true
+        "INFOPLIST_FILE[sdk=macosx*]": Mac-Info.plist
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Dorure connects to your server, which can be on your network.
         "INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphone*]": true
         "INFOPLIST_KEY_UISupportedInterfaceOrientations[sdk=iphone*]": UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

@@ -13,6 +13,7 @@ esac
 team=${DORURE_TEAM_ID:?"set it to the id of the Apple team, such as AB12CD34EF"}
 
 cd "$(dirname "$0")/../.."
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
 out=target/ios
 rm -rf "$out"
 mkdir -p "$out"
@@ -21,7 +22,8 @@ apps/apple/build-core.sh
 xcodegen generate --spec apps/apple/project.yml
 xcodebuild -project apps/apple/Dorure.xcodeproj -scheme Dorure -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath target/xcode \
-  -archivePath "$out/Dorure.xcarchive" -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" archive
+  -archivePath "$out/Dorure.xcarchive" -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" \
+  MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$version" archive
 
 cat > "$out/export.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

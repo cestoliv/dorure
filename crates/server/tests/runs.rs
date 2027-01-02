@@ -209,8 +209,10 @@ impl Home {
 
     /// Moves the clock, and lets the worker do what is due.
     async fn later(&mut self, seconds: i64) {
-        // The requests of a test use the real clock, which also moves.
-        self.now = self.now.max(Timestamp::now()) + SignedDuration::from_secs(seconds);
+        // The requests of a test use the real clock, which also moves. That of a database in a
+        // virtual machine can be some milliseconds ahead.
+        let real = Timestamp::now() + SignedDuration::from_millis(100);
+        self.now = self.now.max(real) + SignedDuration::from_secs(seconds);
         worker::tick(&self.state, self.now).await.unwrap();
     }
 

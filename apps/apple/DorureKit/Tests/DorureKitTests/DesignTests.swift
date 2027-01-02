@@ -28,6 +28,8 @@ struct DesignTests {
   @Test func hasTheLicences() {
     #expect(thirdPartyLicences.contains("Copyright (c) 2023 Phosphor Icons"))
     #expect(thirdPartyLicences.contains("Copyright (c) 2017-2019 Miles Johnson"))
+    #expect(thirdPartyLicences.contains("Sparkle"))
+    #expect(thirdPartyLicences.contains("Used by reqwest"))
   }
 
   // SwiftUI waits for the main thread to resolve a colour of the platform.
