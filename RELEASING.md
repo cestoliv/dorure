@@ -45,7 +45,8 @@ Do this once. The commands run at the root of the repo.
 ### Apple
 
 1. At <https://developer.apple.com/account/resources/certificates>, create a **Developer ID
-   Application** certificate. Open it, so that it lands in your login keychain.
+   Application** certificate. Xcode can refuse to make one, also for the Account Holder. Open it, so
+   that it lands in your login keychain.
 2. In Keychain Access, select it with its private key and export it as `certificates.p12` with a
    password.
 3. At <https://account.apple.com>, create an app-specific password for the notary service.
@@ -75,23 +76,52 @@ rm sparkle.key
 
 ### Android
 
-Create the key of the releases, with the same password for both questions. Keep a copy of the file
-and the password, because Android refuses an update that has another key.
+Create the key of the releases at the root of the main checkout, with the same password for both
+questions. Git ignores the file. Keep a copy of the file and the password, because Android refuses an
+update that has another key.
 
 ```sh
-keytool -genkeypair -keystore release.keystore -alias dorure -keyalg RSA -keysize 4096 \
+keytool -genkeypair -keystore dorure-release.keystore -alias dorure -keyalg RSA -keysize 4096 \
   -validity 36500 -dname CN=Dorure
-base64 -i release.keystore | gh secret set ANDROID_KEYSTORE
+base64 -i dorure-release.keystore | gh secret set ANDROID_KEYSTORE
 gh secret set ANDROID_KEYSTORE_PASSWORD
+```
+
+For builds on your Mac, also store the password in the login keychain. The command asks for it:
+
+```sh
+security add-generic-password -a dorure -s dorure-release-keystore -w
 ```
 
 ## Build a release on your Mac
 
+A local build tests a release. It publishes nothing. Run the commands at the root of the repo. The
+iPhone app has its own section, iOS.
+
+### Android
+
+`wt` copies `dorure-release.keystore` from the main checkout into each new worktree. In another
+checkout, copy it yourself. Then:
+
 ```sh
-apps/apple/build-mac.sh                        # without a team: an ad hoc signature, for a test
-DORURE_KEYSTORE=/path/to/release.keystore DORURE_KEYSTORE_PASSWORD=… \
-  apps/android/gradlew -p apps/android --no-configuration-cache assembleRelease
+export DORURE_KEYSTORE="$PWD/dorure-release.keystore"
+export DORURE_KEYSTORE_PASSWORD=$(security find-generic-password -s dorure-release-keystore -w)
+apps/android/gradlew -p apps/android --no-configuration-cache assembleRelease
 ```
+
+The APK is `apps/android/app/build/outputs/apk/release/app-release.apk`. Keep
+`--no-configuration-cache`, because Gradle would write the password to its cache. Without the two
+variables, the APK has no signature and does not install.
+
+### macOS
+
+```sh
+apps/apple/build-mac.sh
+```
+
+It writes `target/macos/Dorure.dmg` with an ad hoc signature, which is enough for this Mac. For a
+signed and notarized one, the Developer ID certificate and its private key must be in your login
+keychain. The head of the script has the variables to set.
 
 Only a release build of the macOS app looks for updates, and only an APK that has the key of the
 releases.
