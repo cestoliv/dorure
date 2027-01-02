@@ -112,7 +112,12 @@ impl Write<'_> {
         key.ok_or_else(|| Error::refused("invalid", "there is no place there"))
     }
 
-    fn task_patch(&self, id: Uuid, workspace_id: Uuid, edit: TaskEdit) -> Result<TaskPatch, Error> {
+    pub fn task_patch(
+        &self,
+        id: Uuid,
+        workspace_id: Uuid,
+        edit: TaskEdit,
+    ) -> Result<TaskPatch, Error> {
         let mut patch = TaskPatch::default();
         match edit {
             TaskEdit::Title(title) => patch.title = Some(title),

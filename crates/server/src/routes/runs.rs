@@ -9,7 +9,7 @@ use dorure_domain::{
 };
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 use serde::Deserialize;
-use sqlx::{PgConnection, types::Json as Row};
+use sqlx::{PgConnection, PgExecutor, types::Json as Row};
 use utoipa::IntoParams;
 use uuid::Uuid;
 
@@ -97,6 +97,54 @@ pub(crate) async fn settle(write: &mut Write, workspace_id: Uuid) -> Result<(), 
         write
             .event("run", run.id, "created", None::<&Run>, Some(&run))
             .await?;
+    }
+    Ok(())
+}
+
+/// How long a person can undo the close of a task without a new start for its bot.
+const UNDO: SignedDuration = SignedDuration::from_mins(5);
+
+/// Gives the bot its run back when a person undoes a close, so that it goes on and does not start
+/// over. Call it only when a closed task has just opened again. After a close of the bot itself, or
+/// a longer time, the work is over.
+pub(super) async fn resume(write: &mut Write, task: &Task) -> Result<(), Error> {
+    let last: Option<Row<(Run, RunState, Option<Timestamp>)>> = sqlx::query_scalar(
+        "SELECT jsonb_build_array(to_jsonb(r), e.payload->'state'->'old', e.payload->'ack_by'->'old')
+         FROM bot_runs r
+         JOIN actors a ON a.id = r.bot_id AND a.deactivated_at IS NULL
+         JOIN events e ON e.workspace_id = r.workspace_id
+            AND e.entity_type = 'run' AND e.entity_id = r.id AND e.payload->'state'->>'new' = 'done'
+         WHERE r.workspace_id = $1 AND r.task_id = $2 AND r.state = 'done' AND r.bot_id = $4
+            AND e.actor_id IS DISTINCT FROM r.bot_id AND r.ended_at >= $3::timestamptz
+            -- An older run ended before this close.
+            AND e.seq > (
+                SELECT max(c.seq) FROM events c
+                WHERE c.workspace_id = $1 AND c.entity_type = 'task' AND c.entity_id = $2
+                    AND c.payload->'status'->>'new' IN ('done', 'cancelled')
+            )",
+    )
+    .bind(task.workspace_id)
+    .bind(task.id)
+    .bind((write.now - UNDO).to_string())
+    .bind(task.delegate_id)
+    .fetch_optional(write.conn())
+    .await?;
+    let Some(Row((run, state, ack_by))) = last else {
+        return Ok(());
+    };
+    // Another status than the old one is a new decision, and `settle` follows it.
+    let old = match run.started_at {
+        Some(_) => Status::InProgress,
+        None => Status::Todo,
+    };
+    if task.status == old {
+        let mut after = run.clone();
+        // The bot could not acknowledge while the task was closed.
+        let pause = run
+            .ended_at
+            .map_or(SignedDuration::ZERO, |end| write.now.duration_since(end));
+        (after.state, after.ack_by, after.ended_at) = (state, ack_by.map(|by| by + pause), None);
+        save(write, &run, &after).await?;
     }
     Ok(())
 }
@@ -271,6 +319,25 @@ pub(crate) async fn find(
     .fetch_one(db)
     .await?;
     Ok(run)
+}
+
+/// The runs with these ids that wait for an answer, or all of them. `settle` ends the run of a
+/// deleted task, so none of those is left.
+pub(super) async fn rows(
+    db: impl PgExecutor<'_>,
+    scope: &Scope,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Row<Run>>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM bot_runs r
+         WHERE workspace_id = $1 AND state = 'awaiting_input'
+            AND ($2::uuid[] IS NULL OR id = ANY($2))
+         ORDER BY id",
+    )
+    .bind(scope.workspace_id)
+    .bind(ids)
+    .fetch_all(db)
+    .await?)
 }
 
 pub(super) async fn open_of(

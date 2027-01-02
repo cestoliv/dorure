@@ -967,6 +967,105 @@ async fn a_person_takes_a_task_back(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn an_undo_of_a_close_gives_the_run_back(pool: PgPool) {
+    let hook = Receiver::start().await;
+    let mut home = Home::new(pool, Some(&hook)).await;
+    let task = home.task("a").await;
+    let run = async |home: &Home| {
+        let runs = home.runs(&task).await;
+        assert_eq!(runs.len(), 1);
+        let mut run = runs[0].clone();
+        // The deadline moves by the time that the task was closed.
+        run["ack_by"] = json!(run["ack_by"].is_string());
+        run
+    };
+    let undo = async |home: &Home| {
+        let (status, before) = (home.status(&task).await, run(home).await);
+        home.patch(&task, done()).await;
+        assert_eq!(run(home).await["state"], "done");
+        home.patch(&task, json!({"status": status})).await;
+        assert_eq!(run(home).await, before);
+    };
+
+    // The queue, and then a delivery that the close cancelled.
+    undo(&home).await;
+    hook.answer(500);
+    home.later(0).await;
+    hook.one();
+    undo(&home).await;
+    hook.answer(200);
+    home.later(0).await;
+    hook.one();
+    assert_eq!(home.state(&task).await, "delivered");
+    undo(&home).await;
+    // A close just before the deadline, and an Undo after it.
+    home.set_bot(json!({"ack_timeout_minutes": 1})).await;
+    sqlx::query("UPDATE bot_runs SET ack_by = now() + interval '30 seconds'")
+        .execute(&home.app.pool)
+        .await
+        .unwrap();
+    home.patch(&task, done()).await;
+    sqlx::query("UPDATE bot_runs SET ended_at = ended_at - interval '2 minutes'")
+        .execute(&home.app.pool)
+        .await
+        .unwrap();
+    home.patch(&task, json!({"status": "todo"})).await;
+    home.later(60).await;
+    assert_eq!(home.state(&task).await, "delivered");
+    let id = text(&run(&home).await["id"]).to_owned();
+    home.bot_ok("POST", &format!("/v1/runs/{id}/ack"), json!({}))
+        .await;
+    undo(&home).await;
+    home.start(&task).await;
+    undo(&home).await;
+    let question = json!({"body_md": "Which?", "choices": ["a", "b"]});
+    let ask = format!("/v1/runs/{id}/question");
+    home.bot_ok("POST", &ask, question.clone()).await;
+    undo(&home).await;
+    home.later(0).await;
+    assert!(hook.is_quiet(), "the bot hears nothing of it");
+    home.bot_ok("POST", &ask, question).await;
+
+    // A bot that is late does not open the task again.
+    home.patch(&task, done()).await;
+    let error = json!({"status": "error"});
+    home.bot_refused("PATCH", &at(&task), error, 422, "invalid_transition")
+        .await;
+    // Another status starts the work over.
+    home.patch(&task, json!({"status": "todo"})).await;
+    let states = async |home: &Home| {
+        let runs = home.runs(&task).await;
+        let states = runs.iter().map(|run| text(&run["state"]).to_owned());
+        states.collect::<Vec<_>>()
+    };
+    assert_eq!(states(&home).await, ["pending", "done"]);
+
+    // This close ends no run, and the older one stays over.
+    home.patch(&task, json!({"status": "in_progress"})).await;
+    home.patch(&task, done()).await;
+    home.patch(&task, json!({"status": "in_progress"})).await;
+    assert_eq!(states(&home).await, ["cancelled", "done"]);
+    home.patch(&task, json!({"status": "todo"})).await;
+
+    // Later, or after a close of the bot, the run stays over.
+    home.later(0).await;
+    home.start(&task).await;
+    home.patch(&task, done()).await;
+    sqlx::query("UPDATE bot_runs SET ended_at = ended_at - interval '6 minutes'")
+        .execute(&home.app.pool)
+        .await
+        .unwrap();
+    home.patch(&task, json!({"status": "in_progress"})).await;
+    assert_eq!(states(&home).await, ["done", "cancelled", "done"]);
+    home.patch(&task, json!({"status": "todo"})).await;
+    home.later(0).await;
+    home.start(&task).await;
+    home.bot_ok("PATCH", &at(&task), done()).await;
+    home.patch(&task, json!({"status": "in_progress"})).await;
+    assert_eq!(states(&home).await, ["done", "done", "cancelled", "done"]);
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
 async fn a_task_starts_when_its_day_comes(pool: PgPool) {
     let hook = Receiver::start().await;
     let mut home = Home::new(pool, Some(&hook)).await;
@@ -1184,6 +1283,7 @@ async fn a_deleted_bot_leaves_its_tasks(pool: PgPool) {
     // A closed task keeps it, and gets no run when it opens again.
     home.patch(&closed, json!({"status": "todo"})).await;
     assert_eq!(home.runs(&closed).await.len(), 1);
+    assert_eq!(home.state(&closed).await, "done");
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]

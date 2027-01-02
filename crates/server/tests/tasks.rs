@@ -670,7 +670,7 @@ async fn close_without_reason_is_refused(pool: PgPool) {
     let closed = home.close(&task).await;
     home.patch_refused(
         &task,
-        json!({"status": "in_progress"}),
+        json!({"status": "cancelled", "close_reason": {"kind": "wont_do"}}),
         "invalid_transition",
     )
     .await;

@@ -51,6 +51,8 @@ Then sign in to `http://127.0.0.1:3000`, which is the emulator's way to your mac
 - The core throws a `CoreException`. A malformed id or date is another exception, so end with
   `catch (error: Exception)`. In a coroutine, throw a `CancellationException` again.
 - Call `Client.run()` and `Client.sync()` on `Dispatchers.IO`. To cancel the coroutine ends them.
+- Write to the store with `Account.edit`. It leaves the main thread, offers an Undo and says why the
+  core refuses.
 - Work that must survive a rotation, such as a sign-up, runs in the scope of `Account`.
 - Do not put a password or the link of an invitation in `rememberSaveable`. Android writes it to the
   disk.

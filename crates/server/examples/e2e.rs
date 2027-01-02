@@ -3,7 +3,8 @@
 //!
 //! It reads `DATABASE_URL`, where it makes the database `dorure_e2e_<port>`, and `DORURE_LISTEN`. It
 //! sends no mails and stores no attachments. Olive has an account: `olive@example.com` with the
-//! password `correct horse battery`.
+//! password `correct horse battery`, and an empty project `Garden` in the personal workspace, because
+//! the apps cannot make a project yet.
 //!
 //! - `POST /e2e/invitation` gives the link of an invitation for a new address.
 //! - `POST /e2e/down` makes every `/v1` route answer 503, until `POST /e2e/up`. The routes in
@@ -21,15 +22,18 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, to_bytes},
     extract::Request,
-    http::{StatusCode, header::CONTENT_TYPE},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CONTENT_TYPE},
+    },
     middleware::{Next, from_fn},
     response::IntoResponse,
     routing::post,
 };
 use dorure_server::{AppState, Config, MIGRATOR, S3, app, invite_admin};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgConnectOptions};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -44,6 +48,28 @@ async fn invite(pool: &PgPool, url: &str, email: &str) -> Result<String, Box<dyn
         .execute(pool)
         .await?;
     Ok(said.lines().last().unwrap_or_default().to_owned())
+}
+
+/// Sends one request to the server without a network, and gives its answer. `token` can be empty.
+async fn call(
+    server: &Router,
+    request: axum::http::request::Builder,
+    token: &str,
+    body: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    let request = request
+        .header(CONTENT_TYPE, "application/json")
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_string()))?;
+    let what = request.uri().to_string();
+    let response = server.clone().oneshot(request).await?;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await?;
+    if !status.is_success() {
+        let body = String::from_utf8_lossy(&body);
+        return Err(format!("{what} answered {status}: {body}").into());
+    }
+    Ok(serde_json::from_slice(&body)?)
 }
 
 fn failed(error: impl Display) -> (StatusCode, String) {
@@ -86,13 +112,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "display_name": "Olive",
         "password": "correct horse battery",
     });
-    let request = Request::post("/v1/auth/sign-up")
-        .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(olive.to_string()))?;
-    let status = server.clone().oneshot(request).await?.status();
-    if status != StatusCode::CREATED {
-        return Err(format!("the sign-up of Olive answered {status}").into());
-    }
+    call(&server, Request::post("/v1/auth/sign-up"), "", &olive).await?;
+    let sign_in = json!({
+        "email": "olive@example.com",
+        "password": "correct horse battery",
+        "device_name": "e2e",
+    });
+    let olive = call(&server, Request::post("/v1/auth/sign-in"), "", &sign_in).await?;
+    let secret = olive["secret"].as_str().ok_or("no secret")?;
+    let workspaces = call(
+        &server,
+        Request::get("/v1/workspaces"),
+        secret,
+        &Value::Null,
+    )
+    .await?;
+    let personal = workspaces[0]["id"].as_str().ok_or("no workspace")?;
+    let projects = Request::post(format!("/v1/workspaces/{personal}/projects"));
+    let garden = json!({"name": "Garden", "color": "pine", "icon": "plant"});
+    call(&server, projects, secret, &garden).await?;
 
     let down = Arc::new(AtomicBool::new(false));
     let set_down = |value| {

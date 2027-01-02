@@ -42,9 +42,7 @@ impl Status {
         match self {
             Self::Draft => next != Self::Error,
             Self::Todo | Self::InProgress | Self::Error => true,
-            Self::Cancelled | Self::Done => {
-                next == self || matches!(next, Self::Draft | Self::Todo)
-            }
+            Self::Cancelled | Self::Done => next == self || !next.is_closed(),
         }
     }
 }
@@ -219,8 +217,8 @@ mod tests {
             [true, true, true, true, true, true],
             [true, true, true, true, true, true],
             [true, true, true, true, true, true],
-            [true, true, false, false, true, false],
-            [true, true, false, false, false, true],
+            [true, true, true, true, true, false],
+            [true, true, true, true, false, true],
         ];
         for (from, row) in STATUSES.into_iter().zip(allowed) {
             for (to, allowed) in STATUSES.into_iter().zip(row) {

@@ -3,6 +3,7 @@
 
 mod apply;
 mod edit;
+mod lists;
 mod net;
 mod query;
 mod store;
@@ -20,6 +21,10 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 pub use edit::{LabelEdit, ProjectEdit, Spot, TaskEdit};
+pub use lists::{
+    BoardColumn, DropTarget, FilterCounts, TaskFilter, TaskList, TaskPlace, TaskRow, Undo,
+    drop_target,
+};
 pub(crate) use net::{Net, server};
 pub use query::{Rejected, TaskQuery};
 use store::{Store, Write};

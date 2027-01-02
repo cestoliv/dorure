@@ -23,7 +23,6 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.core.content.edit
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import fr.chevro.dorure.design.DorureTheme
 import fr.chevro.dorure.domain.NewTask
 import fr.chevro.dorure.domain.Status
 import java.io.File
@@ -54,7 +53,7 @@ class ShellTest {
 
     @Before
     fun show() {
-        screen.setContent { DorureTheme { Dorure(account) } }
+        screen.setContent { TestApp(account) }
     }
 
     private fun start() = compose.runOnUiThread { account = Account(context, name) }

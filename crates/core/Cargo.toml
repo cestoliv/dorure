@@ -31,7 +31,8 @@ required-features = ["bindgen"]
 [dependencies]
 dorure-domain = { path = "../domain" }
 futures-util.workspace = true
-jiff.workspace = true
+# It brings its own time zones, so that they do not depend on where a phone keeps them.
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true

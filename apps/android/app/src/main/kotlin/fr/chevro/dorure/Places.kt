@@ -32,6 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -39,20 +40,18 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import fr.chevro.dorure.core.Client
 import fr.chevro.dorure.core.CoreException
-import fr.chevro.dorure.core.TaskQuery
+import fr.chevro.dorure.core.TaskRow
 import fr.chevro.dorure.design.DorureIcon
 import fr.chevro.dorure.design.DorureTextStyles
 import fr.chevro.dorure.design.DorureTheme
 import fr.chevro.dorure.design.PhosphorIcon
 import fr.chevro.dorure.design.Spacing
-import fr.chevro.dorure.design.SwatchColor
 import fr.chevro.dorure.design.color
 import fr.chevro.dorure.domain.Project
-import fr.chevro.dorure.domain.Status
-import fr.chevro.dorure.domain.TaskView
 import java.time.Duration
 import java.time.LocalDate
 import java.time.ZonedDateTime
@@ -63,40 +62,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-sealed interface Place {
-    data object Inbox : Place
-
-    data object Today : Place
-
-    data object Upcoming : Place
-
-    data class Project(val id: String) : Place
-}
-
-private val openStatuses = listOf(Status.DRAFT, Status.TODO, Status.IN_PROGRESS, Status.ERROR)
-
-private val everything = TaskQuery(
-    workspaceId = null,
-    projectId = null,
-    inbox = false,
-    parentTaskId = null,
-    statuses = openStatuses,
-    assigneeId = null,
-    delegateId = null,
-    dueFrom = null,
-    dueBy = null
-)
-
-private fun Place.query(today: LocalDate) = when (this) {
-    Place.Inbox -> everything.copy(inbox = true)
-    Place.Today -> everything.copy(dueBy = "$today")
-    Place.Upcoming -> everything.copy(dueFrom = "${today.plusDays(1)}")
-    is Place.Project -> everything.copy(projectId = id)
-}
-
 /** Reads the store again after each change. Null until the first result. */
 @Composable
-private fun <T> read(
+fun <T> read(
     account: Account,
     open: Account.Open,
     vararg keys: Any?,
@@ -113,11 +81,11 @@ private fun <T> read(
 }
 
 /** Without an item, someone deleted it. */
-private class Found<T>(val item: T?)
+class Found<T>(val item: T?)
 
-private val Found<*>?.isGone get() = this != null && item == null
+val Found<*>?.isGone get() = this != null && item == null
 
-private fun <T> find(query: () -> T): Found<T> = try {
+fun <T> find(query: () -> T): Found<T> = try {
     Found(query())
 } catch (_: CoreException.NotFound) {
     Found(null)
@@ -125,7 +93,7 @@ private fun <T> find(query: () -> T): Found<T> = try {
 
 /** Changes at midnight, and on a return to the app, because a wait stops while the device sleeps. */
 @Composable
-private fun today(): LocalDate {
+fun today(): LocalDate {
     var today by remember { mutableStateOf(LocalDate.now()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -143,19 +111,35 @@ private fun today(): LocalDate {
 }
 
 @Composable
-private fun Title(text: String) {
-    Text(
-        text,
-        Modifier
-            .padding(horizontal = Spacing.screen, vertical = Spacing.md)
-            .semantics { heading() },
-        color = DorureTheme.colors.text,
-        style = DorureTextStyles.largeTitle
-    )
+fun Title(text: String, subtitle: String? = null, action: @Composable () -> Unit = {}) {
+    // Beside large text, it would leave no room for a long word.
+    val isBelow = LocalDensity.current.fontScale > 1.3f
+    Row(
+        Modifier.padding(horizontal = Spacing.screen, vertical = Spacing.md),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text,
+                Modifier.semantics { heading() },
+                color = DorureTheme.colors.text,
+                style = DorureTextStyles.largeTitle
+            )
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    color = DorureTheme.colors.textSecondary,
+                    style = DorureTextStyles.callout.tabular
+                )
+            }
+            if (isBelow) action()
+        }
+        if (!isBelow) action()
+    }
 }
 
 @Composable
-private fun Centered(content: @Composable () -> Unit) {
+fun Centered(content: @Composable () -> Unit) {
     Box(
         Modifier
             .fillMaxSize()
@@ -166,88 +150,26 @@ private fun Centered(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun Empty(text: String, tag: String) {
-    Centered {
-        Text(
-            text,
-            Modifier.testTag(tag),
-            color = DorureTheme.colors.textSecondary,
-            textAlign = TextAlign.Center,
-            style = DorureTextStyles.body
-        )
-    }
+fun Empty(text: String, tag: String) = Centered { Hint(text, tag) }
+
+@Composable
+fun Hint(text: String, tag: String) {
+    Text(
+        text,
+        Modifier.testTag(tag),
+        color = DorureTheme.colors.textSecondary,
+        textAlign = TextAlign.Center,
+        style = DorureTextStyles.body
+    )
 }
 
 @Composable
-private fun Loading() {
-    Centered {
-        CircularProgressIndicator(
-            Modifier
-                .testTag("loading")
-                .semantics { contentDescription = "Loading your tasks" }
-        )
-    }
-}
-
-@Composable
-fun TaskList(account: Account, open: Account.Open, place: Place, onTask: (String) -> Unit) {
-    val today = today()
-    // Each account has a workspace, so without one the first pull is not here yet.
-    val tasks by read(account, open, place, today) {
-        if (workspaces().isEmpty()) null else tasks(place.query(today))
-    }
-    val project by read(account, open, place) {
-        (place as? Place.Project)?.let { find { project(it.id) } }
-    }
-    if (project.isGone) return Empty("This project is gone.", "project-gone")
-    Column(Modifier.fillMaxSize()) {
-        val (title, tag, empty) = when (place) {
-            Place.Inbox -> Triple("Inbox", "empty-inbox", "Your Inbox is empty.")
-
-            Place.Today -> Triple("Today", "empty-today", "Nothing is due today.")
-
-            Place.Upcoming ->
-                Triple("Upcoming", "empty-upcoming", "Nothing is due in the next days.")
-
-            is Place.Project ->
-                Triple(
-                    project?.item?.name.orEmpty(),
-                    "empty-project",
-                    "This project has no open task."
-                )
-        }
-        Title(title)
-        val rows = tasks
-        when {
-            rows == null -> Loading()
-            rows.isEmpty() -> Empty(empty, tag)
-            else -> Tasks(rows, onTask)
-        }
-    }
-}
-
-// The task lists replace these rows.
-@Composable
-private fun Tasks(tasks: List<TaskView>, onTask: (String) -> Unit) {
-    LazyColumn(Modifier.fillMaxSize()) {
-        items(tasks, { it.task.id }) { (task) ->
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { onTask(task.id) }
-                    .heightIn(min = 48.dp)
-                    .padding(horizontal = Spacing.screen, vertical = Spacing.lg)
-            ) {
-                Text(
-                    task.title,
-                    color = DorureTheme.colors.text,
-                    style = DorureTextStyles.body
-                )
-                task.dueDate?.let { Due(it) }
-            }
-            HorizontalDivider()
-        }
-    }
+fun Spinner() {
+    CircularProgressIndicator(
+        Modifier
+            .testTag("loading")
+            .semantics { contentDescription = "Loading your tasks" }
+    )
 }
 
 @Composable
@@ -294,7 +216,9 @@ fun SearchScreen(account: Account, open: Account.Open, onTask: (String) -> Unit)
     var text by rememberSaveable { mutableStateOf("") }
     val found by read(account, open, text) {
         // A task and its comments can all match.
-        text to search(text, 50u).map { it.task }.distinctBy { it.task.id }
+        val rows = search(text, 50u).map { it.task }.distinctBy { it.task.id }
+            .map { TaskRow(it, 0u, 0u, 0u, 0u, isWaiting = false) }
+        Triple(text, rows, look())
     }
     Column(Modifier.fillMaxSize()) {
         Title("Search")
@@ -310,11 +234,26 @@ fun SearchScreen(account: Account, open: Account.Open, onTask: (String) -> Unit)
             singleLine = true
         )
         // While a new text is read, the result of the last one stays.
-        val (searched, tasks) = found ?: return
+        val (searched, rows, look) = found ?: return
         when {
-            tasks.isNotEmpty() -> Tasks(tasks, onTask)
+            rows.isNotEmpty() -> Results(rows, look, onTask)
             text.isBlank() -> Empty("Find a task by its words.", "search-hint")
             searched == text -> Empty("No task has these words.", "empty-search")
+        }
+    }
+}
+
+@Composable
+private fun Results(rows: List<TaskRow>, look: Look, onTask: (String) -> Unit) {
+    val today = today()
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(rows, { it.id }) { row ->
+            Box(
+                Modifier
+                    .clickable { onTask(row.id) }
+                    .testTag("task-row-${row.view.task.title}")
+            ) { TaskRowContent(row, look, today) }
+            HorizontalDivider()
         }
     }
 }
@@ -338,7 +277,7 @@ fun BrowseScreen(
     val pending by read(account, open) { pendingCount() }
     var isLeaving by rememberSaveable { mutableStateOf(false) }
     // A shorter page before the first result would lose the place of the scroll.
-    val shown = workspaces ?: return Loading()
+    val shown = workspaces ?: return Centered { Spinner() }
     Column(
         Modifier
             .fillMaxSize()
@@ -402,20 +341,11 @@ private fun ProjectRow(project: Project, depth: Int, onClick: () -> Unit) {
             .fillMaxWidth()
             .clickable(onClick = onClick)
             .heightIn(min = 48.dp)
-            // A deep tree must leave room for the name.
-            .padding(start = Spacing.screen + 22.dp * minOf(depth, 6), end = Spacing.screen),
+            .padding(start = Spacing.screen + indent(depth), end = Spacing.screen),
         horizontalArrangement = Arrangement.spacedBy(Spacing.lg),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        val icon = project.icon?.let { PhosphorIcon.fromId(it) }
-        val tint = project.color?.let { SwatchColor.fromId(it) } ?: SwatchColor.Graphite
-        // The name of an icon that a newer app wrote is ASCII, and an emoji is not.
-        val emoji = project.icon?.takeIf { text -> icon == null && text.any { it.code > 127 } }
-        if (emoji != null) {
-            Text(emoji, style = DorureTextStyles.title)
-        } else {
-            DorureIcon(icon ?: PhosphorIcon.FolderSimple, null, tint = tint.color)
-        }
+        StoredIcon(project.icon, PhosphorIcon.FolderSimple, swatch(project.color).color, 20.sp)
         Text(project.name, color = DorureTheme.colors.text, style = DorureTextStyles.body)
     }
 }

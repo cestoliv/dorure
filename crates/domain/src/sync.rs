@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     Bot, Comment, CommentPatch, EntityKind, Label, LabelPatch, Member, NewComment, NewLabel,
-    NewLink, NewProject, NewTask, Project, ProjectPatch, Task, TaskLink, TaskPatch, Workspace,
+    NewLink, NewProject, NewTask, Project, ProjectPatch, Run, Task, TaskLink, TaskPatch, Workspace,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -246,6 +246,8 @@ pub struct WorkspaceChanges {
     pub tasks: Vec<Task>,
     pub links: Vec<TaskLink>,
     pub comments: Vec<Comment>,
+    /// Only those that wait for an answer. Any other run that changed is in `deleted`.
+    pub runs: Vec<Run>,
     pub deleted: Vec<Deleted>,
 }
 

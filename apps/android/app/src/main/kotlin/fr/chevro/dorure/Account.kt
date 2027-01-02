@@ -5,6 +5,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.util.Log
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -21,10 +24,16 @@ import fr.chevro.dorure.core.signIn as coreSignIn
 import fr.chevro.dorure.core.signUp as coreSignUp
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -56,6 +65,26 @@ class Account(private val context: Context, private val name: String = "account"
     /** The last sync could not write to this device. */
     var isBroken by mutableStateOf(false)
         private set
+
+    /** What [edit] says. It lives here, so that a rotation keeps the Undo. */
+    val snackbars = SnackbarHostState()
+    private var showing: Job? = null
+
+    /** The edits wait for each other in the order of the person, and so do their messages. */
+    private val edits = Mutex()
+
+    /** The projects that this person sees as a board, on this device. */
+    var boards by mutableStateOf(emptySet<String>())
+        private set
+
+    /** The task that the add dialog saves. A rotation must not let the person save it again. */
+    var adding by mutableStateOf<Deferred<Boolean>?>(null)
+
+    /**
+     * Why the core refused that task. The dialog shows it until the person types again.
+     * Clear it when a dialog opens, because the last one can go away with its project.
+     */
+    var addError by mutableStateOf<String?>(null)
 
     /** The person whose store does not open. The sign-in screen offers to delete it. */
     var damaged by mutableStateOf<String?>(null)
@@ -125,12 +154,22 @@ class Account(private val context: Context, private val name: String = "account"
         isOffline = false
         isBroken = false
         damaged = null
+        boards = saved.getStringSet("boards-$userId", null).orEmpty().toSet()
         open = Open(client, userId, email, userName, subscription)
+    }
+
+    fun showBoard(projectId: String, isBoard: Boolean) {
+        val open = open ?: return
+        boards = if (isBoard) boards + projectId else boards - projectId
+        saved.edit { putStringSet("boards-${open.userId}", boards) }
     }
 
     /** Without the listener, nothing holds the client, and its store closes. */
     private fun end(open: Open) {
         open.client.unsubscribe(open.subscription)
+        showing?.cancel()
+        adding = null
+        addError = null
         this.open = null
         saved.edit(commit = true) { remove("token") }
     }
@@ -227,6 +266,64 @@ class Account(private val context: Context, private val name: String = "account"
         }
     }
 
+    /**
+     * Writes off the main thread. It shows [message] with an Undo, which gets what [work] returned.
+     * When the core refuses, it shows why, and the answer is false.
+     */
+    fun <T> edit(
+        message: String? = null,
+        undo: Client.(T) -> Unit = {},
+        work: Client.() -> T
+    ): Deferred<Boolean> = open?.let { edit(it, message, undo, work = work) }
+        ?: CompletableDeferred(false)
+
+    /** The save of the add dialog. Its refusal is a message only when the dialog is gone. */
+    fun add(work: Client.() -> Unit) {
+        val open = open ?: return
+        addError = null
+        adding =
+            edit(open, null, {}, { if (adding != null) addError = it else show(open, it) }, work)
+    }
+
+    private fun <T> edit(
+        open: Open,
+        message: String?,
+        undo: Client.(T) -> Unit,
+        onRefused: (String) -> Unit = { show(open, it) },
+        work: Client.() -> T
+    ): Deferred<Boolean> = scope.async {
+        edits.withLock {
+            try {
+                val old = withContext(Dispatchers.IO) { open.client.work() }
+                if (message != null) {
+                    // The Undo belongs to this account, also when another one is open by then.
+                    show(open, message, "Undo") { edit(open, null, {}) { undo(old) } }
+                }
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                onRefused(error.text())
+                false
+            }
+        }
+    }
+
+    private fun show(
+        open: Open,
+        message: String,
+        action: String? = null,
+        onAction: () -> Unit = {}
+    ) {
+        if (this.open !== open) return
+        // The last change matters most, so no other message stays or waits.
+        showing?.cancel()
+        showing = scope.launch {
+            val answer = snackbars.showSnackbar(message, action, duration = SnackbarDuration.Long)
+            if (answer == SnackbarResult.ActionPerformed) onAction()
+        }
+    }
+
     /** Keeps the store up to date until the caller cancels it or the session ends. */
     suspend fun sync(open: Open) {
         val network = context.getSystemService(ConnectivityManager::class.java)
@@ -288,6 +385,8 @@ class Account(private val context: Context, private val name: String = "account"
 
 fun Exception.text(): String = when (this) {
     is CoreException.Refused -> detail.replaceFirstChar { it.uppercase() } + "."
+
+    is CoreException.NotFound -> "This is gone. Someone deleted it."
 
     is CoreException.Offline ->
         "The server does not answer. Check its address and your connection."
