@@ -372,6 +372,8 @@ class ShellTest {
             startTime = null,
             dueDate = "$due",
             dueTime = null,
+            recurrence = null,
+            reminders = null,
             status = Status.TODO,
             closeReason = null,
             assigneeId = null,

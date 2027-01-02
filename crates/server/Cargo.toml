@@ -15,7 +15,8 @@ base64.workspace = true
 dorure-domain = { path = "../domain", features = ["openapi"] }
 getrandom.workspace = true
 hmac.workspace = true
-jiff.workspace = true
+# The distribution can lack a list of time zones, so the binary has its own.
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 lettre.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

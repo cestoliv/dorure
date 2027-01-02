@@ -29,7 +29,8 @@ async fn post(app: &App, path: &str, secret: Option<&str>, body: Value) -> (Stat
 }
 
 async fn sign_up(app: &App, token: &str, password: &str) -> (StatusCode, Value) {
-    let body = json!({"token": token, "display_name": "Olive", "password": password});
+    let body = json!({"token": token, "display_name": "Olive", "password": password,
+        "time_zone": "europe/paris"});
     post(app, "/v1/auth/sign-up", None, body).await
 }
 
@@ -154,7 +155,7 @@ async fn sign_up_without_an_invitation_is_refused(pool: PgPool) {
     // The link is checked before the password.
     refused(sign_up(&app, "unknown", "short").await, 403, "invalid_link");
     refused(reset(&app, "unknown", "short").await, 403, "invalid_link");
-    let body = json!({"display_name": "Olive", "password": PASSWORD});
+    let body = json!({"display_name": "Olive", "password": PASSWORD, "time_zone": "UTC"});
     refused(
         post(&app, "/v1/auth/sign-up", None, body).await,
         422,
@@ -181,8 +182,23 @@ async fn sign_up_from_an_invitation(pool: PgPool) {
         "no link: {mail}"
     );
     let link = secret_of(&mail);
+    // A day starts at the wrong time without a zone, so it is not optional.
+    let mut body = json!({"token": link, "display_name": "Olive", "password": PASSWORD});
+    for (zone, code) in [(None, "invalid"), (Some("Mars"), "invalid_time_zone")] {
+        if let Some(zone) = zone {
+            body["time_zone"] = json!(zone);
+        }
+        let answer = post(&app, "/v1/auth/sign-up", None, body.clone()).await;
+        refused(answer, 422, code);
+    }
     let (status, user) = sign_up(&app, &link, PASSWORD).await;
     assert_eq!(status, StatusCode::CREATED, "{user}");
+    let zone: String = sqlx::query_scalar("SELECT time_zone FROM users WHERE lower(email) = $1")
+        .bind(OLIVE)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(zone, "Europe/Paris");
     let expected = json!({
         "id": user["id"], "email": "Olive@example.com", "display_name": "Olive",
         "is_admin": false, "email_verified": true,

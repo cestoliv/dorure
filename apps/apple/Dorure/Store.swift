@@ -22,6 +22,7 @@ final class Store {
     self.user = user
     self.client = client
     _ = client.subscribe(listener: Relay(store: self))
+    client.setTimeZone(name: TimeZone.autoupdatingCurrent.identifier)
   }
 
   /// Syncs until `stop`. Returns whether the session ended.
@@ -58,6 +59,7 @@ final class Store {
   }
 
   func updateToday() {
+    client.setTimeZone(name: TimeZone.autoupdatingCurrent.identifier)
     let new = day()
     if new != today { today = new }
   }

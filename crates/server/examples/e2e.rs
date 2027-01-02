@@ -85,6 +85,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "token": token,
         "display_name": "Olive",
         "password": "correct horse battery",
+        "time_zone": "UTC",
     });
     let request = Request::post("/v1/auth/sign-up")
         .header(CONTENT_TYPE, "application/json")

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{
     invitations::{consume, join},
+    settings::known_zone,
     workspaces,
 };
 use crate::{
@@ -189,14 +190,15 @@ pub async fn sign_up(
         &new.token,
     )
     .await?;
+    let time_zone = known_zone(&new.time_zone)?;
     // Before the transaction, which would hold its locks for as long as the hash takes.
     let password_hash = password::hash(new.password).await?;
     let mut tx = state.pool.begin().await?;
     let invited = consume(&mut tx, &new.token, None).await?;
     let Row(user): Row<User> = sqlx::query_scalar(concat!(
         "WITH r AS (
-            INSERT INTO users (email, display_name, password_hash, is_admin, email_verified_at)
-            VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN statement_timestamp() END) RETURNING ",
+            INSERT INTO users (email, display_name, password_hash, is_admin, time_zone, email_verified_at)
+            VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 THEN statement_timestamp() END) RETURNING ",
         columns!(),
         ") SELECT to_jsonb(r) FROM r"
     ))
@@ -204,6 +206,7 @@ pub async fn sign_up(
     .bind(new.display_name)
     .bind(password_hash)
     .bind(invited.is_admin)
+    .bind(time_zone)
     .bind(invited.mailed)
     .fetch_one(&mut *tx)
     .await

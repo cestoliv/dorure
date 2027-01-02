@@ -97,7 +97,7 @@ fn show(result: &QuickAdd) -> String {
         } else {
             "repeat"
         };
-        field(name, Some(recurrence.rule.clone()));
+        field(name, Some(recurrence.rule.to_string()));
     }
     out
 }

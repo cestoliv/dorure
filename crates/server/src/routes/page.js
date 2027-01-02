@@ -60,7 +60,9 @@ const actions = {
       : 'The device is denied.';
   }),
   'sign-up': async ({ display_name, password }) => {
-    const user = await post('auth/sign-up', { token, display_name, password });
+    const user = await post('auth/sign-up', {
+      token, display_name, password, time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    });
     return user.email_verified
       ? 'Your account is ready. Sign in from an app or the command line.'
       : 'Your account is ready. Open the link in the mail that we sent you, then sign in.';

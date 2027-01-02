@@ -82,7 +82,7 @@ impl App {
     pub async fn session(&self, email: &str) -> String {
         let secret = format!("dst_{email}");
         sqlx::query(
-            "INSERT INTO users (email, display_name) VALUES ($1, $1) ON CONFLICT DO NOTHING",
+            "INSERT INTO users (email, display_name, time_zone) VALUES ($1, $1, 'UTC') ON CONFLICT DO NOTHING",
         )
         .bind(email)
         .execute(&self.pool)

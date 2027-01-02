@@ -277,9 +277,48 @@ any running one without it, also a phone.
 ### Recurrence
 
 - Rules use RRULE. A series has one open occurrence at a time.
+- `RecurrenceRule` in `crates/domain/src/recurrence.rs` reads and expands a rule: DAILY, WEEKLY,
+  MONTHLY and YEARLY with INTERVAL, BYDAY (also `2TU` and `-1FR`), BYMONTHDAY (also -1) and BYMONTH.
+  The API refuses any other rule. Do not use the `rrule` crate, because it needs chrono.
+- A recurrence has an anchor, the DTSTART, and the date that the rule gives: start or due. So a
+  later change of a date moves one occurrence and not the series. Start and due keep their distance,
+  and a time stays the same on the clock.
+- A plain MONTHLY or YEARLY on a day that a month lacks takes the last day of the month. An explicit
+  BYMONTHDAY=31 skips the month, as in RFC 5545.
 - Closing an occurrence creates the next one, on the next rule date after the
   scheduled date. It skips past dates.
 - "every!" counts from the close date.
+- Done and Cancelled both make the next occurrence. It is a Todo with the same fields, labels, place,
+  people and reminders, but without the comments, links and files. A delete ends the series.
+- The next occurrence gets a copy of the subtasks at every depth, all open again, with their dates as
+  far from it as before. The links that put them in order come too, so a later step is a Draft again. A
+  copy for a bot never starts before an occurrence that has a start date. Otherwise, a copy without one
+  starts on its own due date or on that of the occurrence, whichever comes first. These stay behind: a subtask that repeats, one that
+  closed as Duplicate or Superseded, and one that a bot made.
+- Opening the last occurrence again deletes the next one when nobody touched it. Otherwise the
+  opened task leaves the series.
+- Only the server makes an occurrence. A device gets it with the next pull.
+- Without a start date, a bot gets an occurrence on its due date. Otherwise it would close one after
+  the other without end. For the same reason, the start after an "every!" is at least the day after
+  the close.
+
+### Reminders
+
+- A reminder is a number of minutes before the start or the due date. A task has at most 10. A due time
+  gets one at that time by default, and an empty list means none.
+- An all-day date counts from 9:00 in the time zone of the assignee.
+- `worker::tick` fires it as a `task.reminded` event without an actor. It fires once for each date
+  and time. A moment that is past when someone writes the dates or the reminders is silent. One that
+  passes while the server is down fires later. A closed task does not remind.
+
+### Time zone
+
+- Each user has an IANA time zone. Sign-up requires it, and `/v1/me/settings` reads and changes it. The
+  one of the assignee decides when a day starts.
+- An app gives the zone of the device to `Client::set_time_zone`. The next sync sends it before the
+  queue, and only when this device did not send the same one last. So the zone follows the device that
+  moved last. A new store sends it too, so a sign-in on a device counts as a move.
+- The server has its own list of zones, from jiff.
 
 ### Sync
 

@@ -20,7 +20,11 @@ use super::{Change, Error, Item};
 /// The rows and the queue hold the JSON of domain types. When such a type gets a new required field,
 /// a migration has to rewrite the rows, or clear them and the cursor so that the next pull gives
 /// them again. The queue has no other copy, so its commands must stay readable.
-const MIGRATIONS: [&str; 2] = [include_str!("schema.sql"), include_str!("0002_bots.sql")];
+const MIGRATIONS: [&str; 3] = [
+    include_str!("schema.sql"),
+    include_str!("0002_bots.sql"),
+    include_str!("0003_scheduler.sql"),
+];
 
 /// The most bytes of a command. The server takes a request of 2 MB, and one that it can never take
 /// would keep the queue waiting.
@@ -77,10 +81,9 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
     Ok(())
 }
 
-fn meta(db: &Connection, key: &str) -> Result<String, Error> {
-    Ok(db
-        .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
-        .query_row([key], |row| row.get(0))?)
+fn meta(db: &Connection, key: &str) -> rusqlite::Result<String> {
+    db.prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+        .query_row([key], |row| row.get(0))
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "`map_err` gives the error")]
@@ -183,7 +186,17 @@ impl Store {
 
     /// Of the last pull, or empty before the first one.
     pub fn cursor(&self) -> Result<String, Error> {
-        meta(&self.db, "cursor")
+        Ok(meta(&self.db, "cursor")?)
+    }
+
+    /// The last time zone that this device sent.
+    pub fn sent_time_zone(&self) -> Result<Option<String>, Error> {
+        Ok(meta(&self.db, "time_zone").optional()?)
+    }
+
+    pub fn set_sent_time_zone(&mut self, name: &str) -> Result<(), Error> {
+        self.write(|write| write.set_meta("time_zone", name))?;
+        Ok(())
     }
 
     /// The first operations that the server has not settled, at least one when there is any.
@@ -275,7 +288,7 @@ impl Store {
 
 impl Write<'_> {
     fn set_meta(&self, key: &str, value: &str) -> Result<(), Error> {
-        self.prepare_cached("UPDATE meta SET value = ?2 WHERE key = ?1")?
+        self.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?
             .execute([key, value])?;
         Ok(())
     }
@@ -512,10 +525,4 @@ impl Write<'_> {
             connection: false,
         })
     }
-}
-
-/// When a device made a change, for the times that the server sets later.
-pub(super) fn moment(time: HlcTime) -> Timestamp {
-    let millis = i64::try_from(time.0 >> 16).unwrap_or(i64::MAX);
-    Timestamp::from_millisecond(millis).unwrap_or(Timestamp::MAX)
 }

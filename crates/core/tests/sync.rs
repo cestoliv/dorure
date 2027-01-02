@@ -31,7 +31,8 @@ use dorure_core::sync::{
     Change, Client, Error, LabelEdit, Listener, ProjectEdit, Spot, TaskEdit, TaskQuery,
 };
 use dorure_domain::{
-    CloseKind, CloseReason, LinkKind, NewLabel, NewLink, NewProject, NewTask, Status, TaskView,
+    CloseKind, CloseReason, LinkKind, NewLabel, NewLink, NewProject, NewTask, Reminder, Status,
+    TaskDate, TaskView,
 };
 use jiff::{Timestamp, civil::Date};
 use proptest::{prelude::*, test_runner::TestRunner};
@@ -344,7 +345,8 @@ impl Device {
                 }
                 row["id"].take();
             }
-            for time in ["created_at", "updated_at"] {
+            // The server makes the id of a series.
+            for time in ["created_at", "updated_at", "series_id"] {
                 row[time].take();
             }
             for time in ["closed_at", "archived_at", "edited_at"] {
@@ -1057,10 +1059,10 @@ struct Step {
     pick: [u8; 3],
 }
 
-const SYNC: u8 = 34;
+const SYNC: u8 = 36;
 
 fn step() -> impl Strategy<Value = Step> {
-    (0..2usize, 0..40u8, any::<[u8; 3]>()).prop_map(|(device, action, pick)| Step {
+    (0..2usize, 0..42u8, any::<[u8; 3]>()).prop_map(|(device, action, pick)| Step {
         device,
         action,
         pick,
@@ -1304,6 +1306,25 @@ fn play(device: &Client, workspace: Uuid, action: u8, [a, b, c]: [u8; 3]) -> Res
         (32, Some(task)) => {
             device.create_comment(task, text(b))?;
         }
+        (34, Some(task)) => {
+            let rule = choose(&["FREQ=DAILY", "FREQ=WEEKLY;INTERVAL=2", "FREQ=MONTHLY"], c);
+            let recurrence = json!({"rule": rule, "from_completion": c % 2 == 0});
+            let recurrence = (b % 4 != 0).then(|| serde_json::from_value(recurrence).unwrap());
+            device.edit_task(task, vec![TaskEdit::Recurrence(recurrence)])?;
+        }
+        (35, Some(task)) => {
+            let relative_to = if b % 2 == 0 {
+                TaskDate::Due
+            } else {
+                TaskDate::Start
+            };
+            let reminder = |minutes_before| Reminder {
+                relative_to,
+                minutes_before,
+            };
+            let reminders = (0..i32::from(c % 4)).rev().map(reminder).collect();
+            device.edit_task(task, vec![TaskEdit::Reminders(reminders)])?;
+        }
         (_, Some(task)) => {
             let comments: Vec<_> = device.comments(task)?.iter().map(|row| row.id).collect();
             match choose(&comments, b) {
@@ -1349,6 +1370,8 @@ async fn converge(server: &Server, steps: Vec<Step>) {
     devices[1].sync().await.unwrap();
     // Whether the server has a change of the other device that this one has not pulled.
     let mut behind = [false; 2];
+    // Whether the server can have made an occurrence or ended a series, which no device does.
+    let mut repeats = false;
     for Step {
         device: i,
         action,
@@ -1357,6 +1380,11 @@ async fn converge(server: &Server, steps: Vec<Step>) {
     {
         let device = &devices[i];
         if action < SYNC {
+            repeats |= matches!(action, 20..=23)
+                && device
+                    .all()
+                    .iter()
+                    .any(|view| view.task.recurrence.is_some());
             match play(device, workspace, action, pick) {
                 Ok(()) | Err(Error::Refused { .. }) => {}
                 Err(error) => panic!("{error:?}"),
@@ -1374,7 +1402,7 @@ async fn converge(server: &Server, steps: Vec<Step>) {
             device.sync().await.unwrap();
         }
         // The rules here and on the server are the same.
-        if !behind[i] {
+        if !behind[i] && !repeats {
             assert_eq!(device.rejected(), rejected);
             assert_eq!(device.effects(), before);
         }

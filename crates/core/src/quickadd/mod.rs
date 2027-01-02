@@ -8,11 +8,12 @@ mod dates;
 mod recurrence;
 mod words;
 
+use dorure_domain::{Recurrence, RecurrenceRule};
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime, Time};
 
 use dates::{Precision, Short, When};
-use recurrence::{Repeat, Rule};
+use recurrence::Repeat;
 use words::{Cursor, Word, fold, utf16_len};
 
 /// A range of UTF-16 code units, the unit of `NSRange` and of Kotlin strings.
@@ -81,17 +82,6 @@ pub struct Moment {
     pub time: Option<Time>,
 }
 
-/// The rule drives [`QuickAdd::start`] when the line has a start, and
-/// [`QuickAdd::due`] otherwise. That date is the first one of the series.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct Recurrence {
-    /// An RRULE value (RFC 5545), without a DTSTART.
-    pub rule: String,
-    /// "every!": count from the close date.
-    pub from_completion: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TokenKind {
@@ -130,6 +120,8 @@ pub struct QuickAdd {
     /// The start can be after the due date: the client shows the error.
     pub start: Option<Moment>,
     pub due: Option<Moment>,
+    /// The rule drives [`QuickAdd::start`] when the line has a start, and [`QuickAdd::due`]
+    /// otherwise. That date is the first one of the series.
     pub recurrence: Option<Recurrence>,
     /// In the order of the line, without overlap.
     pub tokens: Vec<Token>,
@@ -405,8 +397,10 @@ fn settle_dates(
     if let Some((i, repeat)) = repeat {
         kinds[i] = Some(TokenKind::Recurrence);
         result.recurrence = Some(Recurrence {
-            rule: repeat.rule.to_string(),
+            rule: repeat.rule.clone(),
             from_completion: repeat.from_completion,
+            drives: None,
+            anchor: None,
         });
     }
 
@@ -522,7 +516,7 @@ fn settle_times(
 fn moment(
     day: Option<When>,
     time: Option<Time>,
-    rule: Option<&Rule>,
+    rule: Option<&RecurrenceRule>,
     floor: Option<Date>,
     now: DateTime,
 ) -> Option<Moment> {

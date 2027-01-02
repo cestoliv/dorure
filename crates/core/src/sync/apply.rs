@@ -4,7 +4,8 @@
 use dorure_domain::{
     Bot, Command, Comment, CommentPatch, EntityKind, Label, LabelPatch, LinkKind, Member,
     NewComment, NewLabel, NewLink, NewProject, NewTask, Operation, Project, ProjectPatch, Status,
-    Task, TaskLink, TaskPatch, check_close, check_transition, follow_up_starts, place,
+    Task, TaskLink, TaskPatch, check_close, check_schedule, check_transition, follow_up_starts,
+    place,
 };
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Params};
@@ -13,7 +14,7 @@ use uuid::Uuid;
 use super::{
     Error, Item,
     query::{find, list, me},
-    store::{Write, item, moment, uuid},
+    store::{Write, item, uuid},
 };
 
 /// Who changes what, and when.
@@ -51,7 +52,7 @@ impl Write<'_> {
         let scope = Scope {
             workspace_id,
             actor_id: me(self, workspace_id)?.ok_or(Error::NotFound)?,
-            now: moment(operation.time),
+            now: operation.time.moment(),
             replay,
         };
         match operation.command {
@@ -376,6 +377,8 @@ impl Write<'_> {
         {
             return Err(invalid("a time needs a date"));
         }
+        let recurrence = task.recurrence.as_ref();
+        check_schedule(task.start_date, task.due_date, recurrence, &task.reminders)?;
         // A task can stay with a removed member.
         if before.is_none_or(|before| before.assignee_id != task.assignee_id) {
             let workspace = Some(scope.workspace_id);
@@ -410,7 +413,8 @@ impl Write<'_> {
         Ok(())
     }
 
-    fn create_task(&mut self, scope: &Scope, id: Uuid, new: NewTask) -> Result<(), Error> {
+    fn create_task(&mut self, scope: &Scope, id: Uuid, mut new: NewTask) -> Result<(), Error> {
+        new.settle();
         self.check_new(scope, EntityKind::Task, id)?;
         let parent = new.parent_task_id;
         let project = self.home(scope, new.project_id.map(Some), parent)?;
@@ -427,6 +431,9 @@ impl Write<'_> {
             start_time: new.start_time,
             due_date: new.due_date,
             due_time: new.due_time,
+            recurrence: new.recurrence,
+            series_id: None,
+            reminders: new.reminders.unwrap_or_default(),
             status: new.status,
             close_reason: new.close_reason,
             closed_at: closed.then_some(scope.now),
@@ -508,6 +515,7 @@ impl Write<'_> {
         if task.project_id != before.project_id {
             self.move_subtasks(scope, &task)?;
         }
+        // The server makes the next occurrence of a task that repeats, with its own id.
         if closed && !before.status.is_closed() {
             self.start_follow_ups(scope, id)?;
         }

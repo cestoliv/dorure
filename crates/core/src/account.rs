@@ -90,17 +90,20 @@ pub async fn sign_in(
     })
 }
 
-/// Creates an account for the address of the invitation. Call `sign_in` with it next.
+/// Creates an account for the address of the invitation. Call `sign_in` with it next. `time_zone` is
+/// the one of the device, as for `Client::set_time_zone`.
 #[cfg_attr(feature = "uniffi", uniffi::export(async_runtime = "tokio"))]
 pub async fn sign_up(
     invitation: InvitationLink,
     display_name: String,
     password: String,
+    time_zone: String,
 ) -> Result<User, Error> {
     let body = SignUp {
         token: invitation.token,
         display_name,
         password,
+        time_zone,
     };
     let net = Net::new(&invitation.server_url, None)?;
     net.post("sign-up", &body).await

@@ -238,6 +238,8 @@ final class ShellTests: XCTestCase {
       let notNow = app.buttons["Not Now"]
       if notNow.waitForExistence(timeout: 5) {
         notNow.tap()
+        // The sheet can miss a tap while it slides in.
+        if !notNow.waitForNonExistence(timeout: 5) { notNow.tap() }
         XCTAssert(notNow.waitForNonExistence(timeout: 10))
       }
     #endif
@@ -317,7 +319,10 @@ private func accountWithTasks(_ count: Int) async throws -> Account {
   let link = try await invitation()
   let token = try XCTUnwrap(link.split(separator: "#").last)
   let user = try await post(
-    "/v1/auth/sign-up", ["token": String(token), "display_name": "Ada", "password": password])
+    "/v1/auth/sign-up",
+    [
+      "token": String(token), "display_name": "Ada", "password": password, "time_zone": "UTC",
+    ])
   let email = try XCTUnwrap(JSONDecoder().decode(Answer.self, from: user).email)
   let session = try await post(
     "/v1/auth/sign-in", ["email": email, "password": password, "device_name": "test"])

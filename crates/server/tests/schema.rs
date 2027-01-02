@@ -8,9 +8,9 @@ use sqlx::PgPool;
 const SEED: &str = "
 CREATE FUNCTION id(name text) RETURNS uuid LANGUAGE sql IMMUTABLE RETURN md5(name)::uuid;
 
-INSERT INTO users (id, email, display_name) VALUES
-    (id('user'), 'olive@example.com', 'Olive'),
-    (id('other-user'), 'basil@example.com', 'Basil');
+INSERT INTO users (id, email, display_name, time_zone) VALUES
+    (id('user'), 'olive@example.com', 'Olive', 'UTC'),
+    (id('other-user'), 'basil@example.com', 'Basil', 'UTC');
 INSERT INTO workspaces (id, name, kind) VALUES
     (id('a'), 'A', 'personal'),
     (id('b'), 'B', 'shared');
@@ -78,6 +78,9 @@ INSERT INTO bot_runs (
     now(), now(), now(), NULL, NULL, NULL);
 INSERT INTO webhook_deliveries (id, workspace_id, bot_id, run_id, event, status, attempts, next_attempt_at, body) VALUES
     (id('a-delivery'), id('a'), id('a-bot'), id('a-run'), 'task.ready', 'pending', '[]', now(), '{}');
+UPDATE tasks SET recurrence = '{}', series_id = id('a-series') WHERE id = id('a-subtask');
+INSERT INTO task_reminders (workspace_id, task_id, relative_to, minutes_before, handled_date, handled_time) VALUES
+    (id('a'), id('a-subtask'), 'due', 0, '2026-03-02', '2026-03-02T08:00Z');
 ";
 
 async fn accept(pool: &PgPool, sql: &'static str) {
@@ -381,6 +384,11 @@ async fn malformed_values_are_refused(pool: PgPool) {
         ("UPDATE bot_runs SET dispatched_at = NULL WHERE id = id('a-open-run')", "bot_runs_queued_is_pending"),
         ("UPDATE webhook_deliveries SET status = 'x', next_attempt_at = NULL", "webhook_deliveries_status_known"),
         ("UPDATE webhook_deliveries SET status = 'failed'", "webhook_deliveries_pending_has_next"),
+        ("UPDATE tasks SET recurrence = '{}', series_id = id WHERE id = id('a-task')", "tasks_recurrence_needs_date"),
+        ("UPDATE tasks SET series_id = NULL WHERE id = id('a-subtask')", "tasks_recurrence_needs_series"),
+        ("UPDATE task_reminders SET relative_to = 'x'", "task_reminders_relative_to_known"),
+        ("UPDATE task_reminders SET minutes_before = -1", "task_reminders_minutes_range"),
+        ("UPDATE task_reminders SET minutes_before = 527041", "task_reminders_minutes_range"),
     ]).await;
 }
 
@@ -414,16 +422,23 @@ async fn accounts_are_consistent(pool: PgPool) {
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]
 async fn doubles_are_refused_among_live_rows(pool: PgPool) {
     accept(&pool, SEED).await;
+    accept(
+        &pool,
+        "UPDATE tasks SET series_id = id('a-open-series') WHERE id = id('a-task')",
+    )
+    .await;
     let doubles = [
         // Both at the root, where the parent is null.
         ("INSERT INTO projects (workspace_id, name, position) VALUES (id('a'), 'x', 'V')", "projects_position_key"),
         ("INSERT INTO tasks (workspace_id, project_id, title, priority, status, assignee_id, position, created_by)
           VALUES (id('a'), id('a-project'), 'x', 4, 'todo', id('a-user'), 'V', id('a-user'))", "tasks_position_key"),
         ("INSERT INTO labels (workspace_id, name) VALUES (id('a'), 'sHOP')", "labels_name_key"),
+        ("INSERT INTO tasks (workspace_id, title, priority, status, assignee_id, position, created_by, series_id)
+          VALUES (id('a'), 'x', 4, 'todo', id('a-user'), 'W', id('a-user'), id('a-open-series'))", "tasks_series_open_key"),
     ];
     refuse(&pool, &doubles).await;
     refuse(&pool, &[
-        ("INSERT INTO users (email, display_name) VALUES ('OLIVE@example.com', 'x')", "users_email_key"),
+        ("INSERT INTO users (email, display_name, time_zone) VALUES ('OLIVE@example.com', 'x', 'UTC')", "users_email_key"),
         ("INSERT INTO actors (workspace_id, kind, user_id) VALUES (id('a'), 'user', id('user'))", "actors_user_key"),
         ("INSERT INTO task_links (workspace_id, source_task_id, target_task_id, kind)
           VALUES (id('a'), id('a-subtask'), id('a-task'), 'superseded_by')", "task_links_key"),

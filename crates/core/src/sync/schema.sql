@@ -1,4 +1,5 @@
--- `client_id`, `clock` (the time of the last change, as in `HlcTime`) and `cursor` of the last pull.
+-- `client_id`, `clock` (the time of the last change, as in `HlcTime`), `cursor` of the last pull and
+-- `time_zone`, the last one that this device sent.
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
