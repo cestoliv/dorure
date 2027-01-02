@@ -16,9 +16,12 @@ use axum::{
 use dorure_domain::{
     Bot, CloseKind, CloseReason, Command, Comment, Deleted, HlcTime, LinkKind, Member, NewLabel,
     NewLink, NewProject, NewTask, Operation, Pulled, Push, PushResult, Pushed, Rejection, Role,
-    Status, Task, TaskLink, TaskPatch, Workspace, WorkspaceChanges, WorkspaceKind,
+    Run, RunState, Status, Task, TaskLink, TaskPatch, Workspace, WorkspaceChanges, WorkspaceKind,
 };
-use jiff::{Timestamp, civil::date};
+use jiff::{
+    Timestamp, ToSpan,
+    civil::{Date, date},
+};
 
 use super::*;
 
@@ -194,6 +197,7 @@ fn pulled(fill: impl FnOnce(&mut WorkspaceChanges)) -> Pulled {
         tasks: vec![],
         links: vec![],
         comments: vec![],
+        runs: vec![],
         deleted: vec![],
     };
     fill(&mut changes);
@@ -468,10 +472,7 @@ fn local_rules_refuse_and_queue_nothing() {
             code(device.edit_label(garden, vec![LabelEdit::Name("caf\u{e9}".into())])),
         ),
         // Statuses.
-        (
-            "invalid_transition",
-            edit(next, status(Status::InProgress, None)),
-        ),
+        ("invalid_transition", edit(next, done())),
         ("invalid_transition", new(|new| new.status = Status::Error)),
         (
             "close_reason_required",
@@ -1499,30 +1500,36 @@ async fn a_full_store_is_broken_until_a_good_sync() {
 }
 
 #[test]
-fn a_store_from_before_the_bot_settings_opens() {
-    let folder = tempfile::tempdir().unwrap();
-    let old = rusqlite::Connection::open(folder.path().join("dorure.db")).unwrap();
-    old.execute_batch(include_str!("schema.sql")).unwrap();
-    old.execute_batch(
-        r#"PRAGMA user_version = 1;
+fn an_old_store_pulls_everything_again() {
+    // Version 1 has bots without their settings, and version 2 has no runs.
+    for (version, kept) in [(1, "label"), (2, "bot,label")] {
+        let folder = tempfile::tempdir().unwrap();
+        let old = rusqlite::Connection::open(folder.path().join("dorure.db")).unwrap();
+        old.execute_batch(include_str!("schema.sql")).unwrap();
+        old.execute_batch(
+            r#"
         INSERT INTO meta VALUES ('cursor', 'old');
         INSERT INTO entities (kind, id, workspace_id, base, view, dirty) VALUES
             ('bot', 'a', 'w', '{"name": "Robot"}', '{"name": "Robot"}', 0),
             ('label', 'b', 'w', '{}', '{}', 0);"#,
-    )
-    .unwrap();
-    open(&folder);
-    let left: String = old
-        .query_row("SELECT group_concat(kind) FROM entities", [], |row| {
-            row.get(0)
-        })
+        )
         .unwrap();
-    let cursor: String = old
-        .query_row("SELECT value FROM meta WHERE key = 'cursor'", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!((left.as_str(), cursor.as_str()), ("label", ""));
+        old.pragma_update(None, "user_version", version).unwrap();
+        open(&folder);
+        let left: String = old
+            .query_row(
+                "SELECT group_concat(kind ORDER BY kind) FROM entities",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let cursor: String = old
+            .query_row("SELECT value FROM meta WHERE key = 'cursor'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!((left.as_str(), cursor.as_str()), (kept, ""));
+    }
 }
 
 #[test]
@@ -1708,4 +1715,701 @@ fn a_large_store_answers_right() {
     assert_eq!(change.items.len(), 1);
     assert_eq!(device.pending_count().unwrap(), 100);
     assert_eq!(device.task(id(1)).unwrap().task.title, "Buy oat milk");
+}
+
+const TODAY: Date = date(2026, 3, 1);
+const PERSONAL: Uuid = Uuid::from_u128(7);
+
+fn server_run(id: u128, task: u128) -> Run {
+    Run {
+        id: Uuid::from_u128(id),
+        workspace_id: WORKSPACE,
+        task_id: Uuid::from_u128(task),
+        bot_id: BOT,
+        state: RunState::AwaitingInput,
+        error: None,
+        question_comment_id: None,
+        choices: vec![],
+        answer_comment_id: None,
+        created_at: now(),
+        dispatched_at: None,
+        delivered_at: None,
+        ack_by: None,
+        acknowledged_at: Some(now()),
+        started_at: Some(now()),
+        ended_at: None,
+    }
+}
+
+/// The titles, with two dots for each level.
+fn outline(rows: &[TaskRow]) -> Vec<String> {
+    let line = |row: &TaskRow| "..".repeat(row.depth as usize) + &row.view.task.title;
+    rows.iter().map(line).collect()
+}
+
+impl Device {
+    fn rows(&self, place: TaskPlace, filter: TaskFilter) -> Vec<TaskRow> {
+        self.task_list(place, filter, TODAY).unwrap().rows
+    }
+
+    fn outline(&self, place: TaskPlace, filter: TaskFilter) -> Vec<String> {
+        outline(&self.rows(place, filter))
+    }
+
+    fn add_to(&self, project: Uuid, title: &str) -> Uuid {
+        let new = NewTask {
+            project_id: Some(project),
+            ..new_task(title)
+        };
+        self.create_task(WORKSPACE, new).unwrap()
+    }
+
+    fn add_due(&self, title: &str, parent: Option<Uuid>, due: Date) -> Uuid {
+        let new = NewTask {
+            parent_task_id: parent,
+            due_date: Some(due),
+            ..new_task(title)
+        };
+        self.create_task(WORKSPACE, new).unwrap()
+    }
+
+    /// Adds the personal workspace of the user.
+    fn pull_personal(&self) {
+        self.pull(|changes| {
+            changes.workspace.id = PERSONAL;
+            changes.workspace.kind = WorkspaceKind::Personal;
+            changes.actor_id = Uuid::from_u128(8);
+            changes.members.truncate(1);
+            changes.members[0].id = changes.actor_id;
+            changes.bots.clear();
+        });
+    }
+}
+
+#[test]
+fn a_list_is_a_tree_in_order() {
+    let device = Device::new();
+    let p = device.add_project("P", None);
+    let archived = device.add_project("A", Some(p));
+    let below = device.add_project("Below A", Some(archived));
+    let q = device.add_project("Q", Some(p));
+    let r = device.add_project("R", Some(q));
+    let s = device.add_project("S", Some(p));
+    let archive = vec![ProjectEdit::Archived(true)];
+    device.edit_project(archived, archive).unwrap();
+    for (project, title) in [(s, "s"), (r, "r"), (q, "q"), (archived, "a"), (below, "b")] {
+        device.add_to(project, title);
+    }
+    let one = device.add_to(p, "1");
+    let two = device.add_to(p, "2");
+    let middle = device.add_subtask("2.1", two);
+    device.add_subtask("2.1.1", middle);
+    device.add_subtask("2.2", two);
+    device.add_subtask("1.1", one);
+    device.add_to(p, "3");
+
+    let list = device.outline(TaskPlace::Project(p), TaskFilter::All);
+    let all = ["1", "..1.1", "2", "..2.1", "....2.1.1", "..2.2", "3"];
+    assert_eq!(list, [&all[..], &["q", "r", "s"]].concat());
+
+    let unknown = device.task_list(TaskPlace::Project(UNKNOWN), TaskFilter::All, TODAY);
+    assert_eq!(unknown, Err(Error::NotFound));
+}
+
+#[test]
+fn a_subtask_of_a_closed_task_goes_among_the_roots_by_position() {
+    let device = Device::new();
+    let project = device.add_project("P", None);
+    for place in [TaskPlace::Inbox, TaskPlace::Project(project)] {
+        let project_id = (place != TaskPlace::Inbox).then_some(project);
+        let add = |title: &str, parent_task_id: Option<Uuid>, position: &str| {
+            let new = NewTask {
+                project_id: project_id.filter(|_| parent_task_id.is_none()),
+                parent_task_id,
+                position: Some(position.into()),
+                ..new_task(title)
+            };
+            device.create_task(WORKSPACE, new).unwrap()
+        };
+        let closed = add("closed", None, "A");
+        add("b", None, "D");
+        add("a", None, "B");
+        add("y", Some(closed), "E");
+        let x = add("x", Some(closed), "C");
+        add("x.1", Some(x), "A");
+        device.edit_task(closed, vec![done()]).unwrap();
+        let list = device.outline(place, TaskFilter::All);
+        assert_eq!(list, ["a", "x", "..x.1", "b", "y"]);
+    }
+}
+
+#[test]
+fn an_inbox_groups_by_workspace() {
+    let device = Device::new();
+    device.pull_personal();
+    for (workspace, title) in [
+        (PERSONAL, "c"),
+        (WORKSPACE, "a"),
+        (PERSONAL, "d"),
+        (WORKSPACE, "b"),
+    ] {
+        device.create_task(workspace, new_task(title)).unwrap();
+    }
+    device.add_to(device.add_project("P", None), "not here");
+    let inbox = device.outline(TaskPlace::Inbox, TaskFilter::All);
+    assert_eq!(inbox, ["a", "b", "c", "d"]);
+}
+
+#[test]
+fn today_and_upcoming_sort_by_due_date() {
+    let device = Device::new();
+    device.add_due("later", None, date(2026, 3, 5));
+    device.add_due("today", None, TODAY);
+    let parent = device.add_due("parent", None, date(2026, 2, 27));
+    device.add_due("child", Some(parent), date(2026, 2, 20));
+    device.add_due("soon", None, date(2026, 3, 2));
+    device.add_due("overdue", None, date(2026, 2, 26));
+    device.add_due("child of soon", Some(parent), date(2026, 3, 3));
+    device.add_task("without a date");
+
+    let today = || device.outline(TaskPlace::Today, TaskFilter::All);
+    assert_eq!(today(), ["overdue", "parent", "..child", "today"]);
+    // Its parent is not in this list.
+    let upcoming = device.outline(TaskPlace::Upcoming, TaskFilter::All);
+    assert_eq!(upcoming, ["soon", "child of soon", "later"]);
+
+    let no_date = TaskEdit::Due {
+        date: None,
+        time: None,
+    };
+    device.edit_task(parent, vec![no_date]).unwrap();
+    assert_eq!(today(), ["child", "overdue", "today"]);
+}
+
+#[test]
+fn filters_and_counts() {
+    let device = Device::new();
+    let waiting = |id, title: &str, assignee_id| Task {
+        assignee_id,
+        delegate_id: Some(BOT),
+        status: Status::InProgress,
+        ..server_task(id, title)
+    };
+    device.pull(|changes| {
+        changes.tasks = vec![
+            waiting(50, "asks me", ME),
+            waiting(51, "asks another", OTHER),
+            waiting(52, "asks nobody", ME),
+            server_task(53, "of another"),
+            Task {
+                assignee_id: ME,
+                ..server_task(54, "mine")
+            },
+        ];
+        changes.runs = vec![server_run(60, 50), server_run(61, 51)];
+    });
+    for (filter, titles) in [
+        (
+            TaskFilter::All,
+            &[
+                "asks me",
+                "asks another",
+                "asks nobody",
+                "of another",
+                "mine",
+            ][..],
+        ),
+        (TaskFilter::Mine, &["mine"]),
+        (
+            TaskFilter::Bots,
+            &["asks me", "asks another", "asks nobody"],
+        ),
+        (TaskFilter::Waiting, &["asks me"]),
+    ] {
+        let list = device.task_list(TaskPlace::Inbox, filter, TODAY).unwrap();
+        assert_eq!(outline(&list.rows), titles);
+        let counts = FilterCounts {
+            all: 5,
+            mine: 1,
+            bots: 3,
+            waiting: 1,
+        };
+        assert_eq!(list.counts, counts);
+    }
+
+    // The answer of a person ends the wait.
+    device.pull(|changes| {
+        changes.deleted = vec![Deleted {
+            kind: EntityKind::Run,
+            id: Uuid::from_u128(60),
+        }];
+    });
+    assert_eq!(device.rows(TaskPlace::Inbox, TaskFilter::Waiting), []);
+}
+
+#[test]
+fn a_change_that_ends_the_run_ends_the_wait() {
+    for edit in [
+        done(),
+        status(Status::Draft, None),
+        status(Status::Todo, None),
+        TaskEdit::Delegate(None),
+    ] {
+        let device = Device::new();
+        let project = device.add_project("P", None);
+        device.accept_all();
+        device.pull(|changes| {
+            changes.projects = device.projects(WORKSPACE).unwrap();
+            changes.tasks = vec![Task {
+                project_id: Some(project),
+                assignee_id: ME,
+                delegate_id: Some(BOT),
+                status: Status::InProgress,
+                ..server_task(50, "a")
+            }];
+            changes.runs = vec![server_run(60, 50)];
+        });
+        let waiting = || {
+            let board = device.board(project, TaskFilter::Waiting).unwrap();
+            board.iter().map(|column| column.rows.len()).sum::<usize>()
+        };
+        assert_eq!(waiting(), 1);
+        let text = format!("{edit:?}");
+        device.edit_task(Uuid::from_u128(50), vec![edit]).unwrap();
+        assert_eq!(waiting(), 0, "{text}");
+    }
+}
+
+#[test]
+fn a_filter_keeps_each_row_below_its_own_parent() {
+    let device = Device::new();
+    let a = device.add_task("a");
+    let hidden = device.add_subtask("hidden", a);
+    device.add_subtask("orphan", hidden);
+    device.add_subtask("a.2", a);
+    device.add_task("b");
+    let to_bot = vec![TaskEdit::Delegate(Some(BOT))];
+    device.edit_task(hidden, to_bot).unwrap();
+    let mine = device.outline(TaskPlace::Inbox, TaskFilter::Mine);
+    assert_eq!(mine, ["a", "..a.2", "orphan", "b"]);
+}
+
+#[test]
+fn a_filter_keeps_the_order_by_due_date() {
+    let device = Device::new();
+    for (place, first) in [
+        (TaskPlace::Upcoming, date(2026, 3, 3)),
+        (TaskPlace::Today, date(2026, 2, 20)),
+    ] {
+        let day = |n: i32| first.checked_add(n.days()).unwrap();
+        let parent = device.add_due("parent", None, day(0));
+        device.add_due("child", Some(parent), day(2));
+        device.add_due("other", None, day(1));
+        let to_bot = vec![TaskEdit::Delegate(Some(BOT))];
+        device.edit_task(parent, to_bot).unwrap();
+        let all = device.outline(place, TaskFilter::All);
+        assert_eq!(all, ["parent", "..child", "other"]);
+        let mine = device.outline(place, TaskFilter::Mine);
+        assert_eq!(mine, ["other", "child"]);
+    }
+}
+
+#[test]
+fn a_row_counts_its_subtasks_and_comments() {
+    let device = Device::new();
+    let task = device.add_task("a");
+    let child = device.add_subtask("b", task);
+    device.add_subtask("c", child);
+    let closed = device.add_subtask("d", task);
+    device.edit_task(closed, vec![done()]).unwrap();
+    let deleted = device.add_subtask("e", task);
+    device.delete_task(deleted).unwrap();
+    for text in ["One", "Two", "Three"] {
+        device.create_comment(task, text.into()).unwrap();
+    }
+    let last = device.comments(task).unwrap().pop().unwrap();
+    device.delete_comment(last.id).unwrap();
+
+    let rows = device.rows(TaskPlace::Inbox, TaskFilter::All);
+    let counts = |row: &TaskRow| (row.subtasks, row.closed_subtasks, row.comments);
+    let counts: Vec<_> = rows.iter().map(counts).collect();
+    assert_eq!(counts, [(2, 1, 2), (1, 0, 0), (0, 0, 0)]);
+}
+
+#[test]
+fn a_board_has_six_columns_in_order() {
+    let device = Device::new();
+    let p = device.add_project("P", None);
+    let q = device.add_project("Q", Some(p));
+    device.accept_all();
+    let task = |id: u128, title: &str, status, closed: Option<&str>| Task {
+        project_id: Some(p),
+        status,
+        closed_at: closed.map(|time| time.parse().unwrap()),
+        ..server_task(id, title)
+    };
+    device.pull(|changes| {
+        changes.projects = device.projects(WORKSPACE).unwrap();
+        changes.tasks = vec![
+            Task {
+                project_id: Some(q),
+                ..task(10, "in Q", Status::Todo, None)
+            },
+            task(11, "1", Status::Todo, None),
+            task(12, "2", Status::Todo, None),
+            Task {
+                parent_task_id: Some(Uuid::from_u128(11)),
+                ..task(13, "1.1", Status::Todo, None)
+            },
+            task(14, "failed", Status::Error, None),
+            task(15, "first", Status::Done, Some("2026-03-01T01:00:00Z")),
+            task(16, "last", Status::Done, Some("2026-03-01T03:00:00Z")),
+            task(17, "second", Status::Done, Some("2026-03-01T02:00:00Z")),
+        ];
+    });
+    let board = device.board(p, TaskFilter::All).unwrap();
+    let columns: Vec<_> = board
+        .iter()
+        .map(|column| (column.status, outline(&column.rows).join(", ")))
+        .collect();
+    let expected = [
+        (Status::Draft, ""),
+        (Status::Todo, "1, 1.1, 2, in Q"),
+        (Status::InProgress, ""),
+        (Status::Error, "failed"),
+        (Status::Done, "last, second, first"),
+        (Status::Cancelled, ""),
+    ];
+    assert_eq!(
+        columns,
+        expected.map(|(status, rows)| (status, rows.into()))
+    );
+
+    let bots = device.board(p, TaskFilter::Bots).unwrap();
+    assert_eq!(bots.len(), 6);
+    assert!(bots.iter().all(|column| column.rows.is_empty()));
+}
+
+#[test]
+fn a_drop_gives_the_order_on_screen() {
+    let device = Device::new();
+    let p = device.add_project("P", None);
+    let q = device.add_project("Q", Some(p));
+    for (project, name) in [(p, "a"), (p, "b"), (p, "c"), (q, "d"), (q, "e")] {
+        let root = device.add_to(project, name);
+        if name != "c" {
+            let child = device.add_subtask(&format!("{name}1"), root);
+            device.add_subtask(&format!("{name}11"), child);
+            device.add_subtask(&format!("{name}2"), root);
+        }
+    }
+    let place = TaskPlace::Project(p);
+    let rows = device.rows(place, TaskFilter::All);
+    let shape = |rows: &[TaskRow]| -> Vec<(Uuid, u32)> {
+        rows.iter()
+            .map(|row| (row.view.task.id, row.depth))
+            .collect()
+    };
+    let screen = shape(&rows);
+    let mut drops = 0;
+    for (i, &(id, old)) in screen.iter().enumerate() {
+        let below = screen[i + 1..].iter().take_while(|row| row.1 > old).count();
+        let (moved, mut rest) = (&screen[i..=i + below], screen.clone());
+        rest.drain(i..=i + below);
+        for &(below, _) in moved {
+            assert_eq!(drop_target(&rows, id, Some(below), 0), None);
+        }
+        for gap in 0..=rest.len() {
+            let above = gap.checked_sub(1).map(|above| rest[above]);
+            let least = rest.get(gap).map_or(0, |next| next.1);
+            let most = above.map_or(0, |above| above.1 + 1);
+            for depth in -1..=4 {
+                let target = drop_target(&rows, id, above.map(|above| above.0), depth).unwrap();
+                let wanted = u32::try_from(depth).unwrap_or(0).clamp(least, most);
+                assert_eq!(target.depth, wanted);
+
+                let mut expected = rest.clone();
+                let block = moved.iter().map(|&(id, depth)| (id, depth - old + wanted));
+                expected.splice(gap..gap, block);
+                let mut shown = Vec::new();
+                // The error takes the edit back.
+                let undone: Result<(), Error> = device.write(|write| {
+                    let fields = write.task_patch(id, WORKSPACE, target.edit)?;
+                    write.run(WORKSPACE, &Command::UpdateTask { id, fields })?;
+                    shown = lists::task_list(write, place, TaskFilter::All, TODAY)?.rows;
+                    Err(Error::NotFound)
+                });
+                assert_eq!(undone, Err(Error::NotFound));
+                assert_eq!(shape(&shown), expected, "{id} at {gap}, depth {depth}");
+                drops += 1;
+            }
+        }
+    }
+    assert!(drops > 1000, "{drops}");
+}
+
+/// Drops a row of a list in place.
+fn drop_row(device: &Device, filter: TaskFilter, id: Uuid, after: Option<Uuid>, depth: i32) {
+    let rows = device.rows(TaskPlace::Inbox, filter);
+    let target = drop_target(&rows, id, after, depth).unwrap();
+    device.edit_task(id, vec![target.edit]).unwrap();
+}
+
+#[test]
+fn a_drop_with_a_filter_keeps_hidden_siblings_in_order() {
+    let device = Device::new();
+    let [a, hidden_1, b, hidden_2, c] =
+        ["a", "x", "b", "y", "c"].map(|title| device.add_task(title));
+    let parent = device.add_task("parent");
+    let [hidden_3, one, two] = ["z", "1", "2"].map(|title| device.add_subtask(title, parent));
+    for hidden in [hidden_1, hidden_2, hidden_3, parent] {
+        let to_bot = vec![TaskEdit::Delegate(Some(BOT))];
+        device.edit_task(hidden, to_bot).unwrap();
+    }
+    let filter = TaskFilter::Mine;
+    assert_eq!(
+        device.outline(TaskPlace::Inbox, filter),
+        ["a", "b", "c", "1", "2"]
+    );
+
+    drop_row(&device, filter, c, Some(a), 0);
+    let all = || device.outline(TaskPlace::Inbox, TaskFilter::All);
+    let start = ["a", "c", "x", "b", "y", "parent"];
+    assert_eq!(all(), [&start[..], &["..z", "..1", "..2"]].concat());
+
+    // Two rows with the same hidden parent stay siblings.
+    let three = device.add_subtask("3", parent);
+    drop_row(&device, filter, three, Some(one), 0);
+    assert_eq!(all(), [&start[..], &["..z", "..1", "..3", "..2"]].concat());
+
+    // Any other row goes after the last one without a parent.
+    drop_row(&device, filter, a, Some(two), 0);
+    let end = ["x", "b", "a", "y", "parent", "..z", "..1", "..3", "..2"];
+    assert_eq!(all(), [&["c"], &end[..]].concat());
+    drop_row(&device, filter, two, Some(b), 0);
+    let end = ["x", "b", "2", "a", "y", "parent", "..z", "..1", "..3"];
+    assert_eq!(all(), [&["c"], &end[..]].concat());
+}
+
+#[test]
+fn a_drop_that_makes_no_sense_is_none() {
+    let device = Device::new();
+    device.pull_personal();
+    let a = device.add_task("a");
+    let child = device.add_subtask("a.1", a);
+    let b = device.add_task("b");
+    let [c, d] = ["c", "d"].map(|title| device.create_task(PERSONAL, new_task(title)).unwrap());
+    let rows = device.rows(TaskPlace::Inbox, TaskFilter::All);
+    assert_eq!(outline(&rows), ["a", "..a.1", "b", "c", "d"]);
+    for (id, after) in [
+        (a, Some(a)),
+        (a, Some(child)),
+        (UNKNOWN, None),
+        (a, Some(UNKNOWN)),
+        // Another workspace.
+        (a, Some(c)),
+        (a, Some(d)),
+        (d, None),
+        (d, Some(a)),
+        (d, Some(child)),
+    ] {
+        assert_eq!(drop_target(&rows, id, after, 1), None, "{id} {after:?}");
+    }
+
+    // Where the workspaces meet, each one keeps its own rows.
+    let top = drop_target(&rows, d, Some(b), 1).unwrap();
+    let edit = put(None, None, Spot::First).remove(0);
+    assert_eq!(top, DropTarget { depth: 0, edit });
+    let end = drop_target(&rows, a, Some(b), 1).unwrap();
+    let edit = put(None, Some(b), Spot::First).remove(0);
+    assert_eq!(end, DropTarget { depth: 1, edit });
+}
+
+#[test]
+fn a_drop_under_a_sub_project_moves_the_task_there() {
+    let device = Device::new();
+    let p = device.add_project("P", None);
+    let q = device.add_project("Q", Some(p));
+    let empty = device.add_project("Empty", Some(q));
+    let a = device.add_to(p, "a");
+    let b = device.add_to(q, "b");
+    let drop = |place, id, after, depth| {
+        let rows = device.rows(TaskPlace::Project(place), TaskFilter::All);
+        drop_target(&rows, id, after, depth).unwrap().edit
+    };
+    let to = |project, parent, spot| put(Some(project), parent, spot).remove(0);
+    assert_eq!(drop(p, a, Some(b), 0), to(q, None, Spot::After(b)));
+    assert_eq!(drop(p, a, Some(b), 1), to(q, Some(b), Spot::First));
+    // On top, the next row decides.
+    assert_eq!(drop(p, b, None, 0), to(p, None, Spot::First));
+    // Alone, it stays in its own project.
+    let alone = device.add_to(empty, "c");
+    assert_eq!(drop(empty, alone, None, 0), to(empty, None, Spot::First));
+}
+
+#[test]
+fn a_drop_below_an_orphan_stays_in_its_project() {
+    let device = Device::new();
+    let p = device.add_project("P", None);
+    let q = device.add_project("Q", Some(p));
+    device.add_to(p, "a");
+    let closed = device.add_to(q, "closed");
+    let orphan = device.add_subtask("orphan", closed);
+    device.edit_task(closed, vec![done()]).unwrap();
+    let b = device.add_to(q, "b");
+    let rows = device.rows(TaskPlace::Project(p), TaskFilter::All);
+    let target = drop_target(&rows, b, Some(orphan), 0).unwrap();
+    assert_eq!(target.edit, put(Some(q), None, Spot::First).remove(0));
+}
+
+#[test]
+fn add_task_goes_where_the_list_is() {
+    let device = Device::new();
+    let add = |place, status| device.client.add_task(place, "new".into(), status, TODAY);
+    let inbox = TaskPlace::Inbox;
+    assert_eq!(add(inbox, Status::Todo), Err(Error::NotFound));
+    device.pull_personal();
+    let project = device.add_project("P", None);
+    device.add_to(project, "old");
+    for (place, due, home) in [
+        (inbox, None, None),
+        (TaskPlace::Today, Some(TODAY), None),
+        (TaskPlace::Upcoming, Some(date(2026, 3, 2)), None),
+        (TaskPlace::Project(project), None, Some(project)),
+    ] {
+        for status in [Status::Draft, Status::Todo, Status::InProgress] {
+            let id = add(place, status).unwrap();
+            let task = device.task(id).unwrap().task;
+            let workspace = home.map_or(PERSONAL, |_| WORKSPACE);
+            assert_eq!(
+                (
+                    task.workspace_id,
+                    task.project_id,
+                    task.due_date,
+                    task.status
+                ),
+                (workspace, home, due, status)
+            );
+            let rows = device.rows(place, TaskFilter::All);
+            assert_eq!(rows.last().unwrap().view.task.id, id);
+        }
+    }
+    let unknown = add(TaskPlace::Project(UNKNOWN), Status::Todo);
+    assert_eq!(unknown, Err(Error::NotFound));
+}
+
+#[test]
+fn the_undo_of_a_close_brings_everything_back() {
+    let device = Device::new();
+    let [task, other, waiting] = ["a", "b", "c"].map(|title| device.add_task(title));
+    let draft = |title| NewTask {
+        status: Status::Draft,
+        ..new_task(title)
+    };
+    let next = device.create_task(WORKSPACE, draft("next")).unwrap();
+    let blocked = device.create_task(WORKSPACE, draft("blocked")).unwrap();
+    for (from, to) in [
+        (task, next),
+        (task, blocked),
+        (other, blocked),
+        (task, waiting),
+    ] {
+        device.create_link(from, waits(to)).unwrap();
+    }
+    let all = [task, next, blocked, waiting];
+    let shown = || all.map(|id| device.task(id).unwrap().task);
+    let statuses = || shown().map(|task| task.status);
+    let reason = || CloseReason {
+        kind: CloseKind::Completed,
+        url: None,
+        note: None,
+        other_task_id: None,
+    };
+    for old in [
+        Status::Draft,
+        Status::Todo,
+        Status::InProgress,
+        Status::Error,
+    ] {
+        // A draft cannot fail.
+        for step in [Status::Todo, old] {
+            device.edit_task(task, vec![status(step, None)]).unwrap();
+        }
+        let before = shown();
+        let undo = device.close_task(task, Status::Done, reason()).unwrap();
+        let closed = [Status::Done, Status::Todo, Status::Draft, Status::Todo];
+        assert_eq!(statuses(), closed);
+        assert_eq!(
+            undo.iter().map(|undo| undo.id).collect::<Vec<_>>(),
+            [task, next]
+        );
+        for Undo { id, edit } in undo {
+            device.edit_task(id, vec![edit]).unwrap();
+        }
+        assert_eq!(shown(), before);
+    }
+
+    let queue = device.queue();
+    let refused = device.close_task(task, Status::Todo, reason());
+    assert_eq!(code(refused), "close_reason_on_open_task");
+    let unknown = device.close_task(UNKNOWN, Status::Done, reason());
+    assert_eq!(unknown, Err(Error::NotFound));
+    assert_eq!(device.queue(), queue);
+}
+
+#[test]
+fn a_schedule_keeps_the_hour_and_can_be_undone() {
+    let device = Device::new();
+    let time = |text: &str| -> Timestamp { text.parse().unwrap() };
+    let timed = device.add_due("timed", None, date(2026, 3, 28));
+    let at_nine = TaskEdit::Due {
+        date: Some(date(2026, 3, 28)),
+        time: Some(time("2026-03-28T08:00:00Z")),
+    };
+    device.edit_task(timed, vec![at_nine]).unwrap();
+    let plain = device.add_task("plain");
+    let ids = vec![timed, plain];
+    let due = |id| {
+        let task = device.task(id).unwrap().task;
+        (task.due_date, task.due_time)
+    };
+    let before = [due(timed), due(plain)];
+    let schedule =
+        |ids: &[Uuid], day, zone: &str| device.schedule_tasks(ids.to_vec(), day, zone.to_owned());
+
+    // Europe moves its clocks on the 29th.
+    let day = Some(date(2026, 3, 30));
+    for (date, expected) in [
+        (
+            day,
+            [(day, Some(time("2026-03-30T07:00:00Z"))), (day, None)],
+        ),
+        (None, [(None, None); 2]),
+    ] {
+        let scheduled = schedule(&ids, date, "Europe/Paris").unwrap();
+        assert_eq!([due(timed), due(plain)], expected);
+        assert_eq!(scheduled.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
+        for Undo { id, edit } in scheduled {
+            device.edit_task(id, vec![edit]).unwrap();
+        }
+        assert_eq!([due(timed), due(plain)], before);
+    }
+
+    let queue = device.queue();
+    for zone in ["", "Europe/Atlantis"] {
+        assert_eq!(code(schedule(&ids, day, zone)), "invalid");
+    }
+    assert_eq!(device.queue(), queue);
+    // A repeated id has one undo, with the first value.
+    let twice = schedule(&[timed, timed], day, "UTC").unwrap();
+    assert_eq!(twice.len(), 1);
+    device
+        .edit_task(timed, vec![twice[0].edit.clone()])
+        .unwrap();
+    assert_eq!(due(timed), before[0]);
+    let queue = device.queue();
+    let unknown = schedule(&[timed, UNKNOWN], day, "UTC");
+    assert_eq!(unknown, Err(Error::NotFound));
+    assert_eq!([due(timed), due(plain)], before);
+    assert_eq!(device.queue(), queue);
 }

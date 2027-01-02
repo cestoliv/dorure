@@ -5,8 +5,8 @@ use std::{
 
 use axum::{extract::State, http::StatusCode};
 use dorure_domain::{
-    LinkKind, NewLink, NewTask, Status, Task, TaskPatch, TaskView, check_close, check_transition,
-    creates_cycle, out_of_scope_labels,
+    LinkKind, NewLink, NewTask, RuleError, Status, Task, TaskPatch, TaskView, check_close,
+    check_transition, creates_cycle, out_of_scope_labels,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -643,6 +643,9 @@ pub(super) async fn update(
     if after.status.is_closed() && !before.status.is_closed() {
         closing::start_follow_ups(write, scope, id).await?;
     }
+    if before.status.is_closed() && !after.status.is_closed() {
+        runs::resume(write, &after).await?;
+    }
     let old = json!({"project_id": before.project_id});
     let new = json!({"project_id": after.project_id});
     for subtask in subtasks {
@@ -683,6 +686,14 @@ pub async fn update_task(
         let task = find_for(&mut write, &scope, task_id).await?;
         if patch.status == Some(Status::InProgress) {
             runs::started(&mut write, &scope, &task).await?;
+        }
+        // Only a person opens a task again, so a bot that is late changes nothing.
+        if let Some(to) = patch.status
+            && task.status.is_closed()
+            && !to.is_closed()
+        {
+            let from = task.status;
+            return Err(RuleError::Transition { from, to }.into());
         }
     }
     let task = update(&mut write, &scope, task_id, patch).await?;

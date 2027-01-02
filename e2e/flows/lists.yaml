@@ -1,0 +1,134 @@
+# Complete, schedule, reorder and nest tasks in the Inbox, and change a status on the board. It needs
+# the server of crates/server/examples/e2e.rs, and its project Garden, because the Inbox has no board.
+version: 3
+steps:
+  - launch: fr.chevro.dorure
+  # The first start on a CI machine is slow.
+  - await: { idle: true, timeout: 60000 }
+  # A launch keeps the account of the last run.
+  - when: { visible: { id: tab-browse } }
+    steps:
+      - tap: { id: tab-browse }
+      - tap: { id: browse-sign-out }
+      - tap: { id: sign-out-confirm }
+  - await: { visible: { id: login-server }, timeout: 60000 }
+  - type: { into: { id: login-server }, text: "{{var:SERVER ?? http://127.0.0.1:3000}}", clear: true, submit: false }
+  - type: { into: { id: login-email }, text: olive@example.com, clear: true, submit: false }
+  - type: { into: { id: login-password }, text: correct horse battery, clear: true, submit: false }
+  - tap: { id: login-submit }
+  # The sheet that offers to save the password, as in shell.yaml.
+  - tool: await-ui-element
+    args: { condition: hidden, selector: { identifier: login-server }, timeoutMs: 15000 }
+  - launch: fr.chevro.dorure
+  - await: { visible: { id: add-task }, timeout: 60000 }
+  - await: { idle: true, stableFor: 2000, timeout: 15000 }
+  - when: { visible: { text: { equals: Not Now } } }
+    steps:
+      - tap: { text: { equals: Not Now } }
+      - await: { idle: true }
+
+  # A run that failed can leave its tasks, and a project that shows as a board.
+  - tap: { id: tab-browse }
+  - tap: { text: { equals: Garden } }
+  - tap: { id: view-list }
+  - when: { visible: { id: task-check-Prune roses } }
+    steps:
+      - tap: { id: task-check-Prune roses }
+  - await: { visible: { id: empty-project } }
+  # A second tap goes back from the project, so that Browse does not open there later.
+  - tap: { id: tab-browse }
+  - await: { visible: { id: browse-sign-out } }
+  - tap: { id: tab-inbox }
+  - when: { visible: { id: task-check-Sow peas } }
+    steps:
+      - tap: { id: task-check-Sow peas }
+      - await: { hidden: { id: task-row-Sow peas } }
+  - when: { visible: { id: task-check-Mow lawn } }
+    steps:
+      - tap: { id: task-check-Mow lawn }
+  - await: { visible: { id: empty-inbox } }
+
+  - echo: Create
+  - tap: { id: add-task }
+  - type: { into: { id: add-task-title }, text: Sow peas, submit: false }
+  - tap: { id: add-task-submit }
+  - await: { visible: { id: task-row-Sow peas } }
+  - tap: { id: add-task }
+  - type: { into: { id: add-task-title }, text: Mow lawn, submit: false }
+  - tap: { id: add-task-submit }
+  - await: { visible: { id: task-row-Mow lawn, after: { id: task-row-Sow peas } } }
+
+  - echo: Complete with a swipe, and undo
+  - swipe: { from: { id: task-row-Sow peas }, by: { x: 0.4 } }
+  - await: { hidden: { id: task-row-Sow peas } }
+  - assert: { visible: { id: task-row-Mow lawn } }
+  - tap: { id: undo }
+  # Back in its old place.
+  - await: { visible: { id: task-row-Mow lawn, after: { id: task-row-Sow peas } } }
+
+  - echo: Schedule with a swipe
+  - swipe: { from: { id: task-row-Mow lawn }, by: { x: -0.4 } }
+  - tap: { id: schedule-tomorrow }
+  - await: { text: { in: { id: task-row-Mow lawn }, contains: Tomorrow } }
+  - tap: { id: tab-upcoming }
+  - await: { visible: { id: task-row-Mow lawn } }
+  - assert: { hidden: { id: task-row-Sow peas } }
+  - tap: { id: tab-inbox }
+
+  # The script reads where the rows are, so they must stand still before it.
+  - echo: Reorder
+  - await: { visible: { id: task-row-Mow lawn, after: { id: task-row-Sow peas } } }
+  # To the upper part of the first row, so above it.
+  - await: { idle: true }
+  - script: { path: ../drag.mjs, env: { FROM: task-row-Mow lawn, TO: task-row-Sow peas, Y: "0.2" } }
+  - await: { visible: { id: task-row-Sow peas, after: { id: task-row-Mow lawn } } }
+
+  - echo: Nest
+  # In its own place, but to the right.
+  - await: { idle: true }
+  - script: { path: ../drag.mjs, env: { FROM: task-row-Sow peas, TO: task-row-Sow peas, X: "0.6" } }
+  # A step cannot compare indents, but only a parent counts its subtasks.
+  - await: { text: { in: { id: task-row-Mow lawn }, contains: 0 of 1 subtasks } }
+  - assert: { visible: { id: task-row-Sow peas, after: { id: task-row-Mow lawn } } }
+
+  - echo: Change a status on the board
+  - tap: { id: tab-browse }
+  - tap: { text: { equals: Garden } }
+  - tap: { id: add-task }
+  - type: { into: { id: add-task-title }, text: Prune roses, submit: false }
+  - tap: { id: add-task-submit }
+  - await: { visible: { id: task-row-Prune roses } }
+  - tap: { id: view-board }
+  - await: { visible: { id: board-card-Prune roses } }
+  - assert: { visible: { id: board-tab-todo, selected: true } }
+  - assert: { text: { in: { id: board-tab-in_progress }, matches: '\b0$' } }
+  # The tabs do not scroll while the finger holds a card.
+  - scroll-to: { target: { id: board-tab-in_progress }, direction: right }
+  - await: { idle: true }
+  - script: { path: ../drag.mjs, env: { FROM: board-card-Prune roses, TO: board-tab-in_progress } }
+  # The next page looks out at the edge, so a visible card does not say which page has it.
+  - await: { text: { in: { id: board-tab-in_progress }, matches: '\b1$' } }
+  - assert: { text: { in: { id: board-tab-todo }, matches: '\b0$' } }
+  - tap: { id: board-tab-in_progress }
+  - await: { visible: { id: board-tab-in_progress, selected: true } }
+  - assert: { text: { in: { id: board-card-Prune roses }, contains: In progress } }
+
+  # shell.yaml needs an account without open tasks.
+  - echo: Clean up
+  - tap: { id: view-list }
+  - await: { text: { in: { id: task-row-Prune roses }, contains: In progress } }
+  - tap: { id: task-check-Prune roses }
+  - await: { visible: { id: empty-project } }
+  - tap: { id: tab-browse }
+  - await: { visible: { id: browse-sign-out } }
+  - tap: { id: tab-inbox }
+  - tap: { id: task-check-Sow peas }
+  - await: { hidden: { id: task-row-Sow peas } }
+  - tap: { id: task-check-Mow lawn }
+  - await: { visible: { id: empty-inbox } }
+  - tap: { id: tab-browse }
+  - tap: { id: browse-sign-out }
+  # A sign-out drops what the server does not have yet. This text says that it has everything.
+  - await: { visible: { text: The server keeps them }, timeout: 15000 }
+  - tap: { id: sign-out-confirm }
+  - await: { visible: { id: login-submit }, timeout: 15000 }

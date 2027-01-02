@@ -51,8 +51,11 @@ fn types(code: &str) -> Vec<&str> {
 }
 
 /// All that `Client` exports, except its constructor. Kotlin and Swift write the names the same way.
-const METHODS: [&str; 38] = [
+const METHODS: [&str; 43] = [
+    "addTask",
+    "board",
     "bots",
+    "closeTask",
     "comments",
     "createComment",
     "createLabel",
@@ -80,12 +83,14 @@ const METHODS: [&str; 38] = [
     "projects",
     "rejections",
     "run",
+    "scheduleTasks",
     "search",
     "signOut",
     "stop",
     "subscribe",
     "sync",
     "task",
+    "taskList",
     "tasks",
     "unsubscribe",
     "wake",
@@ -109,6 +114,7 @@ fn methods<'a>(code: &'a str, head: &str, keyword: &str) -> Vec<&'a str> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn the_apps_get_the_names_they_use() {
     let temp = tempfile::tempdir().unwrap();
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bindings");
@@ -149,6 +155,14 @@ fn the_apps_get_the_names_they_use() {
             "ProjectEdit",
             "LabelEdit",
             "Spot",
+            "TaskPlace",
+            "TaskFilter",
+            "TaskList",
+            "TaskRow",
+            "FilterCounts",
+            "BoardColumn",
+            "DropTarget",
+            "Undo",
             "SearchHit",
             "Rejected",
             "Session",
@@ -189,6 +203,8 @@ fn the_apps_get_the_names_they_use() {
         "func forgotPassword(serverUrl: String, email: String)async throws",
         "func parseQuickAdd(input: String, context: QuickAddContext)throws",
         "func rebasePlain(plain: [Span], old: String, new: String)",
+        "func dropTarget(rows: [TaskRow], id: Uuid, after: Uuid?, depth: Int32) -> DropTarget?",
+        "func canBecome(from: Status, to: Status) -> Bool",
     ] {
         assert!(swift.contains(signature), "{signature}");
     }
@@ -205,6 +221,8 @@ fn the_apps_get_the_names_they_use() {
         "suspend fun forgotPassword(serverUrl: kotlin.String, email: kotlin.String)",
         "fun parseQuickAdd(input: kotlin.String, context: QuickAddContext)",
         "fun rebasePlain(plain: List<Span>, old: kotlin.String, new: kotlin.String)",
+        "fun dropTarget(rows: List<TaskRow>, id: Uuid, after: Uuid?, depth: kotlin.Int): DropTarget?",
+        "fun canBecome(from: Status, to: Status): kotlin.Boolean",
     ] {
         assert!(kotlin.contains(signature), "{signature}");
     }

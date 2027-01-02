@@ -167,6 +167,10 @@ any running one without it, also a phone.
   A flow that signs in starts the app again to drop the sheet, as `shell.yaml` does. To start a
   simulator with the settings, use `npx --no-install argent run boot-device --udid <UDID>`. Add
   `--force` when it already runs.
+- No step of Argent can drag after a long press. Use `script: { path: ../drag.mjs }`, which takes the
+  ids `FROM` and `TO`.
+- The server for UI tests gives the account of the flows an empty project, `Garden`. A flow closes its
+  tasks at the end, because `shell.yaml` needs an account without open tasks.
 - To run one flow, use `npx --no-install argent e2e run e2e/flows/<feature>.yaml --device <id>`.
   `argent e2e check <file>` finds mistakes without a device.
 - Use the Argent of the repo, not a global one. Each installation has its own tool server,
@@ -202,7 +206,8 @@ any running one without it, also a phone.
   file stays with it when an edit removes the reference.
 - A file goes out of reach with its task, but not with its comment. Its bytes stay in
   S3.
-- Devices hold no attachments and no runs, and a pull does not name them.
+- Devices hold no attachments, and a pull does not name them. Of the runs, they hold only
+  those that wait for an answer. Any other run that changed is in `deleted` of a pull.
 
 ### Statuses
 
@@ -211,6 +216,9 @@ any running one without it, also a phone.
 - A close reason is a kind, an optional URL and an optional note. The kinds are
   Completed, Merged PR, Duplicate, Won't do, Superseded and Failed.
 - Duplicate and Superseded require the other task and create the link.
+- A person can give a closed task any open status again. A bot cannot.
+- An Undo of a close brings back the status, the follow-ups that the device saw start, and the run
+  of the bot. `Client::close_task` gives the edits that undo it.
 
 ### Links
 
@@ -245,6 +253,10 @@ any running one without it, also a phone.
 - A run takes a slot when it goes out or when the bot claims it. It keeps the slot until
   it ends, also while it waits for a person. After the acknowledgement there is no
   deadline.
+- When a person closes a task and gives it its old status back within 5 minutes, the bot gets the
+  same run back, with the rest of its deadline, also when the bot has no free slot. Nothing tells
+  the bot. When it gave up in between, a person sets the task to Draft and then to Todo to start it
+  over. Later, or after a close of the bot itself, the run stays over.
 - The next comment of a person answers a question. The bot gets the same run again, as
   `task.answered`, with a new deadline. An acknowledgement
   counts only when the bot can have the answer: an attempt is on its way, or got no reply.
@@ -308,6 +320,8 @@ any running one without it, also a phone.
   readable.
 - `Client::sync`, `Client::run`, `Client::sign_out` and the async functions of `account` need a
   tokio runtime with timers and network. The other functions of `Client` need none.
+- `Client::task_list` and `Client::board` give rows that are ready to draw, and `drop_target`
+  says where a dragged row goes. The apps do not sort, count or nest tasks themselves.
 - Each account has its own SQLite file. Workspaces, members and bots change online only.
 - Search uses Postgres full-text on the server and SQLite FTS5 on devices. `GET /v1/search`
   covers every workspace of the caller, also for a bot.

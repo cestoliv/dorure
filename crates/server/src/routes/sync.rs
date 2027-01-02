@@ -24,7 +24,7 @@ use sqlx::{PgConnection, types::Json as Row};
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use super::{bots, comments, labels, links, members, projects, tasks, workspaces};
+use super::{bots, comments, labels, links, members, projects, runs, tasks, workspaces};
 use crate::{
     AppState,
     auth::{Scope, User},
@@ -418,19 +418,16 @@ async fn changes(
         tasks: rows!(tasks, Task),
         links: rows!(links, Link),
         comments: rows!(comments, Comment),
+        runs: rows!(runs, Run),
         deleted: Vec::new(),
     };
-    // What changed and has no live row is gone. The workspace, its members and its bots stay, and a
-    // device holds no attachments and no runs.
+    // What changed and has no live row is gone, also a run that no longer waits for an answer. The
+    // workspace, its members and its bots stay, and a device holds no attachments.
     let mut gone = named.unwrap_or_default();
     gone.retain(|(kind, _)| {
         !matches!(
             kind,
-            EntityKind::Workspace
-                | EntityKind::Member
-                | EntityKind::Bot
-                | EntityKind::Attachment
-                | EntityKind::Run
+            EntityKind::Workspace | EntityKind::Member | EntityKind::Bot | EntityKind::Attachment
         )
     });
     macro_rules! live {
@@ -445,6 +442,7 @@ async fn changes(
     live!(tasks, Task);
     live!(links, Link);
     live!(comments, Comment);
+    live!(runs, Run);
     changes.deleted = gone
         .into_iter()
         .map(|(kind, id)| Deleted { kind, id })

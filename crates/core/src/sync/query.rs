@@ -80,6 +80,11 @@ fn of_workspace<T: DeserializeOwned>(
     list(db, &sql, [kind.as_str(), &workspace_id.to_string()])
 }
 
+pub(super) fn projects(db: &Connection, workspace_id: Uuid) -> Result<Vec<Project>, Error> {
+    let order = "parent_id, view ->> 'position', id";
+    of_workspace(db, EntityKind::Project, workspace_id, order)
+}
+
 /// A row that shows, in this workspace or in any.
 pub(super) fn find<T: DeserializeOwned>(
     db: &Connection,
@@ -147,6 +152,50 @@ fn views(db: &Connection, tasks: Vec<Task>) -> Result<Vec<TaskView>, Error> {
     Ok(tasks.into_iter().map(view).collect())
 }
 
+pub(super) fn tasks(db: &Connection, query: &TaskQuery) -> Result<Vec<TaskView>, Error> {
+    let mut sql = "SELECT view FROM entities WHERE kind = 'task' AND view IS NOT NULL".to_owned();
+    let mut values = Vec::new();
+    for (condition, value) in [
+        (" AND workspace_id = ?", query.workspace_id),
+        (" AND project_id = ?", query.project_id),
+        (" AND parent_id = ?", query.parent_task_id),
+        (" AND view ->> 'assignee_id' = ?", query.assignee_id),
+        (" AND view ->> 'delegate_id' = ?", query.delegate_id),
+    ] {
+        if let Some(value) = value {
+            sql += condition;
+            values.push(value.to_string());
+        }
+    }
+    if query.inbox {
+        sql += " AND project_id IS NULL";
+    }
+    let mut order = "";
+    for (condition, date) in [
+        (" AND due_date >= ?", query.due_from),
+        (" AND due_date <= ?", query.due_by),
+    ] {
+        if let Some(date) = date {
+            sql += condition;
+            values.push(date.to_string());
+            order = "due_date, ";
+        }
+    }
+    if !query.statuses.is_empty() {
+        let marks = vec!["?"; query.statuses.len()].join(", ");
+        sql += &[" AND status IN (", &marks, ")"].concat();
+        values.extend(query.statuses.iter().map(|status| status.as_str().into()));
+    }
+    sql += &[
+        " ORDER BY ",
+        order,
+        "project_id, parent_id, view ->> 'position', id",
+    ]
+    .concat();
+    let tasks = list(db, &sql, params_from_iter(values))?;
+    views(db, tasks)
+}
+
 /// The full-text query for what a person typed: each word is the start of a word in the text.
 /// Quotes take the meaning away from every other character. A word of signs alone matches nothing,
 /// so it is left out. `routes/search.rs` in the server has the same rules.
@@ -197,8 +246,7 @@ impl Client {
 
     /// Archived ones included. Siblings are in order.
     pub fn projects(&self, workspace_id: Uuid) -> Result<Vec<Project>, Error> {
-        let order = "parent_id, view ->> 'position', id";
-        of_workspace(self.store().db(), EntityKind::Project, workspace_id, order)
+        projects(self.store().db(), workspace_id)
     }
 
     /// By name.
@@ -224,49 +272,7 @@ impl Client {
         reason = "a binding gives owned values"
     )]
     pub fn tasks(&self, query: TaskQuery) -> Result<Vec<TaskView>, Error> {
-        let mut sql =
-            "SELECT view FROM entities WHERE kind = 'task' AND view IS NOT NULL".to_owned();
-        let mut values = Vec::new();
-        for (condition, value) in [
-            (" AND workspace_id = ?", query.workspace_id),
-            (" AND project_id = ?", query.project_id),
-            (" AND parent_id = ?", query.parent_task_id),
-            (" AND view ->> 'assignee_id' = ?", query.assignee_id),
-            (" AND view ->> 'delegate_id' = ?", query.delegate_id),
-        ] {
-            if let Some(value) = value {
-                sql += condition;
-                values.push(value.to_string());
-            }
-        }
-        if query.inbox {
-            sql += " AND project_id IS NULL";
-        }
-        let mut order = "";
-        for (condition, date) in [
-            (" AND due_date >= ?", query.due_from),
-            (" AND due_date <= ?", query.due_by),
-        ] {
-            if let Some(date) = date {
-                sql += condition;
-                values.push(date.to_string());
-                order = "due_date, ";
-            }
-        }
-        if !query.statuses.is_empty() {
-            let marks = vec!["?"; query.statuses.len()].join(", ");
-            sql += &[" AND status IN (", &marks, ")"].concat();
-            values.extend(query.statuses.iter().map(|status| status.as_str().into()));
-        }
-        sql += &[
-            " ORDER BY ",
-            order,
-            "project_id, parent_id, view ->> 'position', id",
-        ]
-        .concat();
-        let store = self.store();
-        let tasks = list(store.db(), &sql, params_from_iter(values))?;
-        views(store.db(), tasks)
+        tasks(self.store().db(), &query)
     }
 
     /// The links from and to a task, oldest first.

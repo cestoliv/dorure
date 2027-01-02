@@ -534,17 +534,20 @@ impl Write<'_> {
         Ok(())
     }
 
-    /// Call it only when `task` has just closed.
-    fn start_follow_ups(&mut self, scope: &Scope, task: Uuid) -> Result<(), Error> {
-        let follow_ups: Vec<Task> = list(
+    pub(super) fn follow_ups(&self, task: Uuid) -> Result<Vec<Task>, Error> {
+        list(
             self,
             "SELECT t.view FROM entities l
              JOIN entities t ON t.kind = 'task' AND t.id = l.target_id
              WHERE l.kind = 'link' AND l.task_id = ?1
                 AND l.view ->> 'kind' = 'next_to_start' AND t.view IS NOT NULL",
             [task.to_string()],
-        )?;
-        for mut follow_up in follow_ups {
+        )
+    }
+
+    /// Call it only when `task` has just closed.
+    fn start_follow_ups(&mut self, scope: &Scope, task: Uuid) -> Result<(), Error> {
+        for mut follow_up in self.follow_ups(task)? {
             let id = follow_up.id;
             let predecessors: Vec<Status> = list(
                 self,

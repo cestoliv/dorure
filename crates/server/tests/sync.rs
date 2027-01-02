@@ -703,7 +703,7 @@ async fn pull_gives_everything_then_only_changes(pool: PgPool) {
         assert_eq!(changes["full"], false);
         let mut seen = BTreeSet::new();
         for kind in [
-            "members", "bots", "projects", "labels", "tasks", "links", "comments",
+            "members", "bots", "projects", "labels", "tasks", "links", "comments", "runs",
         ] {
             seen.extend(
                 ids(&changes[kind])
@@ -779,6 +779,57 @@ async fn pull_gives_everything_then_only_changes(pool: PgPool) {
     assert_eq!(ids(&all["tasks"]), set([&other]));
     assert_eq!((&all["links"], &all["comments"]), (&json!([]), &json!([])));
     assert_eq!(ids(&all["members"]).len(), 2);
+}
+
+#[sqlx::test(migrator = "dorure_server::MIGRATOR")]
+async fn a_pull_has_the_runs_that_wait(pool: PgPool) {
+    let home = Home::new(pool).await;
+    let (bot, token) = home.app.bot(&home.workspace).await;
+    let as_bot = async |method: &str, path: &str, body: Option<Value>| {
+        let (status, answer) = home.app.send(method, path, Some(&token), body).await;
+        assert!(status.is_success(), "{method} {path}: {answer}");
+        answer
+    };
+    let new = json!({"title": "a", "status": "todo", "delegate_id": bot});
+    let task = home.task(new).await;
+    let run = as_bot("GET", "/v1/bots/me/inbox", None).await[0]["id"].clone();
+    let gone = json!([{"kind": "run", "id": run}]);
+
+    // A run that is still in the queue is not for the devices.
+    let (all, cursor) = home.changes("").await;
+    assert_eq!(all["runs"], json!([]));
+    let path = format!("/v1/runs/{}", text(&run));
+    as_bot("POST", &format!("{path}/claim"), None).await;
+    let ask = async || {
+        let question = json!({"body_md": "Which one?"});
+        as_bot("POST", &format!("{path}/question"), Some(question)).await;
+    };
+    ask().await;
+    let (changes, cursor) = home.changes(&cursor).await;
+    assert_eq!(ids(&changes["runs"]), set([&run]));
+    assert_eq!(changes["runs"][0]["state"], "awaiting_input");
+    assert_eq!(changes["runs"][0]["task_id"], task);
+    assert_eq!(changes["deleted"], json!([]));
+    assert_eq!(ids(&home.changes("").await.0["runs"]), set([&run]));
+
+    let comments = format!("/tasks/{}/comments", text(&task));
+    home.ok("POST", &comments, Some(json!({"body_md": "Blue"})))
+        .await;
+    let (changes, _) = home.changes(&cursor).await;
+    assert_eq!((&changes["runs"], &changes["deleted"]), (&json!([]), &gone));
+
+    // A deleted task takes its run along.
+    as_bot("POST", &format!("{path}/claim"), None).await;
+    ask().await;
+    let (changes, cursor) = home.changes(&cursor).await;
+    assert_eq!(ids(&changes["runs"]), set([&run]));
+    home.ok("DELETE", &format!("/tasks/{}", text(&task)), None)
+        .await;
+    let (changes, _) = home.changes(&cursor).await;
+    assert_eq!(changes["runs"], json!([]));
+    let deleted = changes["deleted"].as_array().unwrap();
+    assert!(deleted.contains(&gone[0]), "{deleted:?}");
+    assert_eq!(home.changes("").await.0["runs"], json!([]));
 }
 
 #[sqlx::test(migrator = "dorure_server::MIGRATOR")]

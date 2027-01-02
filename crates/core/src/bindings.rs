@@ -1,5 +1,6 @@
 //! What Swift and Kotlin need besides the public items of this crate.
 
+use dorure_domain::Status;
 use jiff::{
     Timestamp,
     civil::{Date, DateTime, Time},
@@ -8,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     quickadd::{self, Context, QuickAdd, Span},
-    sync::{Client, Error},
+    sync::{self, Client, DropTarget, Error, TaskRow},
 };
 
 type CivilTime = Time;
@@ -90,6 +91,32 @@ fn parse(input: String, context: Context) -> Result<QuickAdd, Error> {
 )]
 fn rebase_plain(plain: Vec<Span>, old: String, new: String) -> Vec<Span> {
     quickadd::rebase_plain(&plain, &old, &new)
+}
+
+/// Where a row goes when it is dropped just below `after`, or on top without it. `rows` are those
+/// on screen, in order, and can lack the rows that a filter hides. The rows below `id` in the tree
+/// go along. Null when it cannot go there.
+///
+/// It knows only the rows on screen. So below a row that a hidden task joins to `id`, the edit can
+/// still be refused with `cycle`.
+#[uniffi::export]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "a binding gives owned values"
+)]
+fn drop_target(
+    rows: Vec<TaskRow>,
+    id: Uuid,
+    after: Option<Uuid>,
+    depth: i32,
+) -> Option<DropTarget> {
+    sync::drop_target(&rows, id, after, depth)
+}
+
+/// Whether the rules let a task go from one status to another. The same status is always allowed.
+#[uniffi::export]
+fn can_become(from: Status, to: Status) -> bool {
+    from.can_become(to)
 }
 
 #[cfg(test)]
